@@ -1,0 +1,743 @@
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -45,6 +45,7 @@
+     GSTransferSnapshot GetTransferSnapshot() const override;
+ 
+ private:
++    void ResolveGxmUnlocked();
+     void ResetUnlocked();
+     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
+diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+@@ -0,0 +1,343 @@
++// Private on-device experiment. This is a 3D layer, not a general GS replacement.
++// Requires a CT32 target and an observed full Z24 zero clear on the VS route.
++// An incomplete GXM pass never reaches VRAM. Only one GXM thread owns the context.
++// The GS raster lock protects collection, including work submitted from PATH1.
++#include "ufe_gpu.h"
++#include <pthread.h>
++#include <condition_variable>
++#include <atomic>
++#include <memory>
++#include <chrono>
++#include <psp2/io/fcntl.h>
++
++namespace ufe_layer {
++using Clock=std::chrono::steady_clock;
++using Palette=std::array<uint16_t,512>;
++constexpr unsigned W=640, H=224, MaxFaces=16000, MaxBatches=2400, MaxImages=64;
++constexpr unsigned MaxTexels=UFE_GPU_TEXTURE_BYTES/4;
++static std::atomic<unsigned> tick{0};
++static uint32_t elapsed(Clock::time_point t) {
++    return uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-t).count());
++}
++static void mark(const char* k, uint32_t n) { vita_startup::diagnosticMarker(k,n); }
++static bool isTextureUpload(const GSTransferCommand &c) {
++    if(c.direction!=0u || c.bitbltbuf.dbp<210u*32u)return false;
++    const auto &b=c.bitbltbuf;
++    unsigned pw=64u,ph=32u;
++    switch(b.dpsm) {
++        case GS_PSM_CT32: case GS_PSM_CT24: case GS_PSM_T8H:
++        case GS_PSM_T4HL: case GS_PSM_T4HH: break;
++        case GS_PSM_CT16: case GS_PSM_CT16S:ph=64u;break;
++        case GS_PSM_T8: pw=128u;ph=64u;break;
++        case GS_PSM_T4: pw=128u;ph=128u;break;
++        default:return false;
++    }
++    const unsigned width=c.trxreg.rrw,height=c.trxreg.rrh;
++    if(!width || !height || !b.dbw || width>4096 || height>4096)return false;
++    const unsigned lastX=c.trxpos.dsax+width-1u,lastY=c.trxpos.dsay+height-1u;
++    const unsigned pagesAcross=(b.dbw*64u+pw-1u)/pw;
++    unsigned endPages=(lastY/ph)*pagesAcross + lastX/pw+1u;
++    return b.dbp+endPages*32u<=512u*32u;
++}
++static bool opaque(const GSDrawState& s) {
++    if(commonDepthTexture(s))return true;
++    // Two short passes in the fight use an indexed 64x64 patch entirely
++    // inside a T8 page. Validate all the other state with the same guard.
++    if(s.textureWidth!=64u || s.textureHeight!=64u || s.context.tex0.tbw!=1u ||
++       s.context.tex0.psm!=GS_PSM_T8)return false;
++    auto check=s;check.textureWidth=128u;check.context.tex0.tbw=2u;
++    return commonDepthTexture(check);
++}
++struct ImageData {
++    unsigned base=0,w=0,h=0;
++    bool four=false;
++    uint32_t generation=0;
++    Palette pal{};
++    std::vector<uint32_t> rgba;
++    std::vector<uint8_t> source;
++    bool geometry(const GSDrawState &s) const {
++        const auto& tex=s.context.tex0;
++        return base==tex.tbp0 && w==s.textureWidth && h==s.textureHeight && four==(tex.psm==GS_PSM_T4);
++    }
++    bool samePalette(const Palette& p) const {
++        const size_t n=four?32u:512u;
++        return !std::memcmp(p.data(),pal.data(),n) && !std::memcmp(p.data()+256,pal.data()+256,n);
++    }
++    // All physical pages for this texture are contiguous for the guarded stride.
++    // Never infer stable contents merely from a recurring video-memory address.
++    template<bool Four> bool prepare(const GSDrawState& s,const uint8_t* memory,
++                           GSMem::TexturePageCache& cache, const Palette& colors) {
++        const unsigned pageHeight=Four?128u:64u;
++        const auto& tex=s.context.tex0;
++        const unsigned bytes=((unsigned(s.textureWidth)+127u)>>7)*((s.textureHeight+pageHeight-1)/pageHeight)*8192u;
++        const unsigned offset=tex.tbp0*256u;
++        if (bytes==0 || offset+bytes>GSMem::MEMORY_SIZE) return false;
++        const auto *raw=memory+offset;
++        if (geometry(s)&&samePalette(colors)&&source.size()==bytes&&rgba.size()==w*h
++                && !std::memcmp(source.data(),raw,bytes)) return true;
++        // Resize before changing the cache identity, so a failed allocation
++        // cannot turn a partially decoded image into a cache hit.
++        rgba.resize(size_t(s.textureWidth)*s.textureHeight);
++        source.resize(bytes);
++        base=tex.tbp0; w=s.textureWidth; h=s.textureHeight; four=Four; pal=colors;
++        std::memcpy(source.data(),raw,bytes);
++        TriangleSampler<Four> t{memory,cache,colors.data(),base*(Four?512u:256u),tex.tbw/2u,w-1u,h-1u};
++        // Images here are copied from the content-checked backing bytes, not a
++        // stale resident texture page left by a different clut/texture.
++        t.initial=nullptr;
++        for(unsigned v=0;v<h;++v) for(unsigned u=0;u<w;++u) {
++            const unsigned px=t.at(t.address(u,v));
++            // PS2 GS neutral opacity is 128. Keep binary holes transparent.
++            rgba[v*w+u]=(px&0xffffffu)|((px>>24)?0xff000000u:0u);
++        }
++        return true;
++    }
++};
++struct Call {
++    unsigned first,image;
++    GSDrawState state;
++};
++struct Layer {
++    pthread_t thread{};
++    std::mutex mutex;
++    std::condition_variable signal;
++    bool created=false,initialized=false,job=false,stop=false,active=false;
++    int result=-100;
++    uint32_t samples[4]{};
++    std::array<ImageData,MaxImages> images;
++    unsigned nimage=0,texels=0,last=MaxImages,fbp=UINT32_MAX;
++    unsigned clearTarget=UINT32_MAX,firstTick=0;
++    bool recording=false;
++    uint32_t generation=1;
++    void invalidateImages(){last=MaxImages; ++generation;}
++    std::atomic<int> bad{0};
++    std::atomic<unsigned> lastGood{0},lastPad{0};
++    uint32_t missingSince=0;
++    unsigned fightTicks=0;
++    std::vector<UfeGpuVertex> vertices;
++    std::vector<Call> calls;
++    std::vector<uint32_t> pixels;
++    uint32_t frames=0,facets=0,draws=0,failures=0;
++    SceUID log=-1;
++    void clearPackets() {
++        vertices.clear(); calls.clear();
++        nimage=texels=0; last=MaxImages; fbp=UINT32_MAX;
++    }
++    int render() {
++        int status=ufe_gpu_begin(0);
++        if (status) return status;
++        for(unsigned i=0;i<calls.size();++i) {
++            const auto& c=calls[i];
++            const auto& tex=images[c.image];
++            const unsigned end=i+1<calls.size()?calls[i+1].first:unsigned(vertices.size());
++            status=ufe_gpu_draw(vertices.data()+c.first,end-c.first,tex.rgba.data(),tex.w,tex.h,
++                     UFE_GPU_DEPTH_TEST|UFE_GPU_DEPTH_WRITE|UFE_GPU_ALPHA_APPROX);
++            if(status)break;
++        }
++        int done=ufe_gpu_end(status?nullptr:pixels.data(),W);
++        return status?status:done;
++    }
++    static void* entry(void *opaque) {
++        auto& l=*static_cast<Layer*>(opaque);
++        int rc=ufe_gpu_init(W,H);
++        if(!rc) {
++            for(int k=0;k<3;++k) { rc=ufe_gpu_probe(l.samples); if(rc!=UFE_GPU_ERR_READBACK)break; }
++        }
++        std::unique_lock<std::mutex> lock(l.mutex);
++        l.result=rc; l.initialized=true; l.signal.notify_all();
++        while(!rc) {
++            l.signal.wait(lock,[&]{return l.job || l.stop;});
++            if(l.stop)break;
++            lock.unlock();
++            int draw=l.render();
++            lock.lock();
++            l.result=draw; l.job=false; l.signal.notify_all();
++        }
++        lock.unlock();
++        ufe_gpu_shutdown();
++        return nullptr;
++    }
++    void open() {
++        pixels.resize(W*H); vertices.reserve(MaxFaces*3u);
++        calls.reserve(MaxBatches);
++        pthread_attr_t attr;
++        int err=pthread_attr_init(&attr);
++        if(!err) {
++            err=pthread_attr_setstacksize(&attr,512u*1024u);
++            if(!err)err=pthread_create(&thread,&attr,entry,this);
++            pthread_attr_destroy(&attr);
++        }
++        if(err) { mark("gxm-thread-failed",uint32_t(err));return; }
++        created=true;
++        std::unique_lock<std::mutex> lock(mutex);
++        signal.wait(lock,[&]{return initialized;});
++        mark("gxm-probe",uint32_t(result));
++        for(unsigned i=0;i<4;++i){
++            char k[24];std::snprintf(k,sizeof(k),"gxm-sample-%u",i);mark(k,samples[i]);
++        }
++        if(result)return;
++        active=true;
++        log=sceIoOpen("ux0:data/UFDR00001/gxm-stats.tsv",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_TRUNC,0666);
++        const char head[]="tick\tfbp\tfaces\tdraws\ttextures\ttexels\tgxm_us\tmerge_us\tcovered\tresult\n";
++        if(log>=0)sceIoWrite(log,head,sizeof(head)-1);
++    }
++    void close() {
++        if(created) {
++            {std::lock_guard<std::mutex> hold(mutex);stop=true;signal.notify_all();}
++            if(pthread_join(thread,nullptr)) { mark("gxm-not-joined",1);return; }
++            created=false;
++        }
++        if(log>=0){sceIoClose(log);log=-1;}
++        mark("gxm-frames",frames);mark("gxm-faces",facets);mark("gxm-draws",draws);
++        mark("gxm-fight-ticks",fightTicks);
++        mark("gxm-healthy",unsigned(active && !bad.load()));
++    }
++    int findImage(const GSDrawState& s,const uint8_t* vram,GSMem::TexturePageCache& cache,const Palette& p) {
++        if(last<nimage && images[last].geometry(s)) return int(last);
++        for(unsigned n=0;n<nimage;++n) {
++            auto &cached=images[n];
++            if(!cached.geometry(s) || !cached.samePalette(p))continue;
++            if(cached.generation!=generation) {
++                if(std::memcmp(cached.source.data(),vram+cached.base*256u,cached.source.size()))continue;
++                cached.generation=generation;
++            }
++            return int(last=n);
++        }
++        unsigned area=unsigned(s.textureWidth)*s.textureHeight;
++        if(nimage==MaxImages || area>MaxTexels-texels)return -1;
++        auto &i=images[nimage];
++        bool ok=s.context.tex0.psm==GS_PSM_T4?i.prepare<true>(s,vram,cache,p):i.prepare<false>(s,vram,cache,p);
++        if(!ok)return -1;
++        i.generation=generation;texels+=area; last=nimage++;
++        return int(last);
++    }
++    static UfeGpuVertex project(const GSVertex& v,const GSDrawState& s) {
++        const auto &o=s.context.xyoffset;
++        const float inv=std::fabs(v.q)>1.0e-8f?1.f/v.q:1.f;
++        const int fog=s.prim.fge?int(v.fog):255;
++        auto tint=[&](unsigned value,unsigned bg){
++            return std::min(255u,(value*2u*fog+bg*(255-fog)+127u)/255u);
++        };
++        const unsigned color=tint(v.r,s.fogR)|(tint(v.g,s.fogG)<<8)|(tint(v.b,s.fogB)<<16)|0xff000000u;
++        return UfeGpuVertex{v.x-float(o.ofx>>4),v.y-float(o.ofy>>4),
++            std::clamp(float(v.z)*(1.f/16777215.f),0.f,1.f),color,v.s*inv,v.t*inv};
++    }
++    bool push(const GSPrimitiveBatch& batch,const uint8_t *vram,GSMem::TexturePageCache& cache,const Palette& p) {
++        const auto &s=batch.state;
++        if(!recording || bad.load(std::memory_order_relaxed) || !active || s.context.frame.fbp!=clearTarget ||
++            vertices.size()>=MaxFaces*3u || calls.size()>=MaxBatches) return false;
++        const auto &t=s.context.tex0;
++        if(t.cbp<210u*32u || t.cbp>512u*32u-4u) return false;
++        int ix;
++        try {ix=findImage(s,vram,cache,p);} catch(const std::bad_alloc&){return false;}
++        if(ix<0)return false;
++        UfeGpuVertex dst[3];
++        for(unsigned i=0;i<3;++i){
++            dst[i]=project(batch.vertices[i],s);
++            const auto& v=dst[i];
++            if(!(std::fabs(v.u)<65536.f&&std::fabs(v.v)<65536.f&&v.z>=0.f&&v.z<=1.f))return false;
++        }
++        if(calls.empty()) {fbp=s.context.frame.fbp; firstTick=tick.load(std::memory_order_relaxed);}
++        if(calls.empty() || calls.back().image!=unsigned(ix))
++            calls.push_back({unsigned(vertices.size()),unsigned(ix),s});
++        vertices.insert(vertices.end(),dst,dst+3);
++        return true;
++    }
++    // Keep the CPU-produced background and the subsequent GS display transfer/HUD.
++    // This preview approximates fog, per-vertex modulation and transparent edges.
++    // Z remains private to the 3D pass. Other CPU effects cannot sample its depth.
++    void fail(int error) {
++        if(!bad.exchange(error,std::memory_order_acq_rel)) mark("gxm-draw-error",uint32_t(error));
++        recording=false;
++        clearPackets();
++    }
++    void resolve(uint8_t *vram) {
++        if(vertices.empty())return;
++        int rc=0; unsigned touched=0;
++        auto before=Clock::now();
++        {
++            std::unique_lock<std::mutex> lock(mutex);
++            job=true;signal.notify_all();
++            signal.wait(lock,[&]{return !job;});
++            rc=result;
++        }
++        const auto submitUs=elapsed(before);
++        before=Clock::now();
++        if(!rc) {
++            uint8_t* frame=vram+fbp*8192u;
++            for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x) {
++                const uint32_t px=pixels[y*W+x];
++                if((px>>24)==0)continue;
++                const uint32_t fb=GSPSMCT32::addrPSMCT32(0u,10u,x,y);
++                const uint32_t dst=(px&0xffffffu)|0x80000000u;
++                std::memcpy(frame+fb,&dst,4u);++touched;
++            }
++            if(!touched && vertices.size()>=3072u)rc=-110;
++        }
++        const auto mergeUs=elapsed(before);
++        if(!rc) {
++            if(touched && vertices.size()>=3072u) {
++                const auto lastTick=lastGood.load(std::memory_order_relaxed);
++                if(firstTick!=lastTick && firstTick>=1668u && firstTick<1796u)++fightTicks;
++                lastPad.store(vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed),std::memory_order_release);
++                lastGood.store(firstTick,std::memory_order_release);
++            }
++            if(!frames)mark("gxm-first-tick",firstTick);
++            ++frames;facets+=uint32_t((vertices.size()/3u));draws+=uint32_t(calls.size());
++        }
++        if(log>=0){
++            char buf[192];
++            int n=std::snprintf(buf,sizeof(buf),"%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%d\n",
++                firstTick,fbp,unsigned((vertices.size()/3u)),unsigned(calls.size()),nimage,texels,submitUs,mergeUs,touched,rc);
++            if(n>0&&size_t(n)<sizeof(buf))sceIoWrite(log,buf,n);
++        }
++        if(rc)fail(rc);else clearPackets();
++    }
++};
++static Layer *live=nullptr;
++static void depthClear(unsigned fbp) {
++    auto* p=live;
++    if(!p)return;
++    p->clearTarget=fbp;
++    p->recording=p->active && !p->bad.load(std::memory_order_relaxed) && (fbp==0u||fbp==70u) && tick.load(std::memory_order_relaxed)>=1330;
++}
++} // namespace ufe_layer
++extern "C" void ufeSceneTick(unsigned v){ufe_layer::tick.store(v,std::memory_order_relaxed);}
++extern "C" bool ufeSceneOpen(){
++    using namespace ufe_layer;
++    try {live=new Layer;live->open();}
++    catch(...) {mark("gxm-open-failed",1u);return false;}
++    mark("gxm-required",1u);
++    return live->active;
++}
++extern "C" bool ufeSceneHealthy(){
++    using namespace ufe_layer;
++    auto *p=live;
++    if(!p||p->bad.load(std::memory_order_acquire))return false;
++    const auto current=tick.load(std::memory_order_acquire);
++    auto good=p->lastPad.load(std::memory_order_acquire);
++    const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
++    if(current>=1673u && polls+18u>=1673u && polls+18u<1800u && good+4u<polls) {
++        mark("gxm-missing-tick",current);
++        return false;
++    }
++    if(current>=1673u && polls+18u<1673u) {
++        const uint32_t now=uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++            ufe_layer::Clock::now().time_since_epoch()).count());
++        if(!p->missingSince)p->missingSince=now;
++        if(now-p->missingSince>90000u && good+4u<polls) {
++            mark("gxm-wait-timeout",current);
++            return false;
++        }
++    } else p->missingSince=0;
++    return true;
++}
++extern "C" void ufeSceneClose(){
++    using namespace ufe_layer;
++    if(live){live->close();if(!live->created)delete live;live=nullptr;}
++}
++void GSCpuBackend::ResolveGxmUnlocked()
++{
++    auto* p=ufe_layer::live;
++    if(p)p->resolve(m_vram);
++}
+diff --git a/ps2xRuntime/include/runtime/gs/ufe_gpu.h b/ps2xRuntime/include/runtime/gs/ufe_gpu.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/gs/ufe_gpu.h
+@@ -0,0 +1,63 @@
++#ifndef UFE_GPU_H
++#define UFE_GPU_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Single owner, single thread, no display takeover. Pixel order in RAM is RGBA.
++ * Positions are in top-left-origin framebuffer pixels. Larger z (0..1) is nearer.
++ * Input triangles are independent. Texture coordinates are normalized. */
++typedef struct UfeGpuVertex {
++    float x, y, z;
++    uint32_t rgba;
++    float u, v;
++} UfeGpuVertex;
++
++enum {
++    UFE_GPU_DEPTH_TEST = 1,          /* >= */
++    UFE_GPU_DEPTH_WRITE = 2,
++    UFE_GPU_BLEND = 4,               /* source alpha over destination */
++    UFE_GPU_LINEAR = 8,
++    UFE_GPU_ALPHA_APPROX = 16,       /* source alpha, not a fragment discard */
++    UFE_GPU_CLAMP = 32,              /* default repeat on both axes */
++    UFE_GPU_MAX_DRAW_VERTICES = 65535,
++    UFE_GPU_MAX_FRAME_VERTICES = 98304,
++    UFE_GPU_MAX_TEXTURES = 128,
++    UFE_GPU_TEXTURE_BYTES = 8 * 1024 * 1024
++};
++
++enum {
++    UFE_GPU_ERR_STATE = -1, UFE_GPU_ERR_ARGUMENT = -2,
++    UFE_GPU_ERR_MEMORY = -3, UFE_GPU_ERR_SHADER = -4,
++    UFE_GPU_ERR_VERTEX_LIMIT = -5, UFE_GPU_ERR_TEXTURE_LIMIT = -6,
++    UFE_GPU_ERR_READBACK = -7, UFE_GPU_ERR_DEPTH = -8,
++    UFE_GPU_ERR_TEXTURE = -9
++};
++
++/* All int functions return 0 on success, else a negative code (including raw
++ * GXM errors). A failed draw poisons the current frame. Call end to drain it.
++ * A failed begin or init needs no cleanup. Repeated init with the same size
++ * between frames is harmless. */
++int ufe_gpu_init(int width, int height);
++int ufe_gpu_begin(uint32_t clear_rgba);
++/* texture == NULL means untextured. Tightly packed texture texels are copied
++ * on first use of (pointer,width,height) in this scene. Do not recycle/mutate
++ * that pointer before end. Vertices may be reused immediately after draw. */
++int ufe_gpu_draw(const UfeGpuVertex *vertices, unsigned count,
++                 const uint32_t *texture, int tw, int th, unsigned flags);
++/* Synchronous. pixels may be NULL to finish and discard. A failed draw
++ * prevents any partial result from being copied to the destination. */
++int ufe_gpu_end(uint32_t *pixels, int stride_pixels);
++/* Optional after init. Probes actual clear, Z-order, texture and a second
++ * scene. Four samples in that order, no filesystem accesses or screen flips. */
++int ufe_gpu_probe(uint32_t samples[4]);
++void ufe_gpu_shutdown(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,4 @@
++extern "C" void ufeSceneTick(unsigned);
+ #include "runtime/ee_scheduler.h"
+ #include "ps2x/iop/iop_subsystem.h"
+ #if defined(PLATFORM_VITA)
+@@ -2156,6 +2157,7 @@
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        ufeSceneTick(static_cast<unsigned>(m_vsyncTick));
+ #if defined(PLATFORM_VITA)
+         // Sample on the guest thread before publishing the VBlank. The
+         // display thread must never race a guest write to the task table.
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -256,7 +256,13 @@
+             const auto &entries = padScript();
+             if (entries.empty() || !runtime)
+                 return;
+-            const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
++            uint64_t tick = runtime->eeScheduler().currentVSyncTick();
++#if defined(PLATFORM_VITA)
++            if(tick>=1330u) {
++                const uint64_t available=uint64_t(vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed))+19u;
++                tick=std::min(tick,available);
++            }
++#endif
+             for (const PadScriptEntry &e : entries)
+                 if (tick >= e.first && tick <= e.last)
+                     setButton(state, e.mask, true);
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -2156,6 +2156,8 @@
+     Reset();
+ }
+ 
++#include "runtime/gs/gxm_scene.inc"
++
+ void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
+ {
+     if (vram && vramSize < GSMem::MEMORY_SIZE)
+@@ -2175,6 +2177,10 @@
+ 
+ void GSCpuBackend::ResetUnlocked()
+ {
++    if (auto* p=ufe_layer::live) {
++        p->recording=false;
++        p->clearPackets();
++    }
+     m_clut.fill(0u);
+     m_clutCbp.fill(0u);
+     m_texturePageCache.Invalidate();
+@@ -2233,6 +2239,10 @@
+ 
+ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    if (auto* p=ufe_layer::live) {
++        p->last=ufe_layer::MaxImages;
++        if(tex0.cbp<210u*32u || tex0.cbp>512u*32u-4u)ResolveGxmUnlocked();
++    }
+     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
+     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
+     const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+@@ -2281,6 +2291,8 @@
+ 
+ void GSCpuBackend::Flush()
+ {
++    std::lock_guard<std::mutex> gpuLock(m_mutex);
++    ResolveGxmUnlocked();
+     // CPU backend is immediate. GPU backends may submit command buffers here.
+ }
+ 
+@@ -2292,12 +2304,15 @@
+ 
+ void GSCpuBackend::Sync(GSSyncReason)
+ {
++    std::lock_guard<std::mutex> gpuLock(m_mutex);
++    ResolveGxmUnlocked();
+     // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
+ }
+ 
+ uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    const_cast<GSCpuBackend*>(this)->ResolveGxmUnlocked();
+     return ReadVramUnlocked(psm, base, bw, x, y);
+ }
+ 
+@@ -2319,6 +2334,7 @@
+ void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    ResolveGxmUnlocked();
+     WriteVramUnlocked(psm, base, bw, x, y, value);
+ }
+ 
+@@ -2332,6 +2348,7 @@
+ void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    const_cast<GSCpuBackend*>(this)->ResolveGxmUnlocked();
+     if (!m_vram || m_vramSize == 0u)
+     {
+         out.clear();
+@@ -2478,6 +2495,7 @@
+     case GS_PRIM_POINT:
+     {
+         const GSVertex &v = batch.vertices[0];
++        ResolveGxmUnlocked();
+         const auto &ctx = state.context;
+         int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
+         int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
+@@ -2813,6 +2831,7 @@
+ 
+ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+ {
++    ResolveGxmUnlocked();
+     const GSDrawState &state = batch.state;
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+@@ -2964,7 +2983,13 @@
+             if (mask.writeRgb == mask.writeAlpha &&
+                 fillPageRows(m_vram, m_vramSize, ctx, drawX0, drawY0, drawX1, drawY1,
+                              mask.writeRgb, pack32(r, g, b, outA), mask.writeDepth && !ctx.zbuf.zmask, z1))
++            {
++                if(drawX0==0 && drawY0==0 && drawX1==639 && drawY1==223 &&
++                   mask.writeDepth && !ctx.zbuf.zmask && (z1&0xffffffu)==0 &&
++                   ctx.frame.psm==GS_PSM_CT32 && ctx.frame.fbw==10 && ctx.zbuf.zbp==140 &&
++                   ctx.zbuf.psm==GS_PSM_Z24)ufe_layer::depthClear(ctx.frame.fbp);
+                 return;
++            }
+         }
+         for (int y = drawY0; y <= drawY1; ++y)
+             for (int x = drawX0; x <= drawX1; ++x)
+@@ -2974,6 +2999,22 @@
+ 
+ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+ {
++    if (auto* pass=ufe_layer::live; pass) {
++        if (pass->bad.load(std::memory_order_relaxed)) return;
++        if (!pass->recording) {
++            const unsigned idx=ufe_layer::tick.load(std::memory_order_relaxed);
++            if(idx>=1668u && idx<1796u && ufe_layer::opaque(batch.state)) {pass->fail(-112);return;}
++        } else if (batch.state.context.frame.fbp!=pass->clearTarget) {
++            ResolveGxmUnlocked();
++            pass->recording=false;
++        } else if (m_vram && m_vramSize>=GSMem::MEMORY_SIZE && ufe_layer::opaque(batch.state)) {
++            if (pass->push(batch,m_vram,m_texturePageCache,m_clut)) return;
++            // Never overrun a frame arena or leave unsubmitted geometry pending.
++            pass->fail(-111);return;
++        } else if(batch.state.context.zbuf.zmask && !pass->vertices.empty()) {
++            ResolveGxmUnlocked();
++        }
++    }
+     const GSDrawState &state = batch.state;
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+@@ -3143,6 +3184,7 @@
+ 
+ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+ {
++    ResolveGxmUnlocked();
+     const GSDrawState &state = batch.state;
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+@@ -3243,6 +3285,7 @@
+         command.trxreg.rrh != 16u || command.bitbltbuf.dpsm != GS_PSM_CT32 ||
+         command.direction != 0u) return 0u;
+     std::lock_guard<std::mutex> hold(m_mutex);
++    ResolveGxmUnlocked();
+     if (!m_vram || m_vramSize < GSMem::MEMORY_SIZE) return 0u;
+     const auto p = reinterpret_cast<uintptr_t>(data);
+     const auto v = reinterpret_cast<uintptr_t>(m_vram);
+@@ -3287,6 +3330,9 @@
+ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    if(auto *p=ufe_layer::live; p && ufe_layer::isTextureUpload(command)) {
++        p->invalidateImages();
++    } else ResolveGxmUnlocked();
+     m_transfer = command;
+     m_transferState.x = command.trxpos.dsax;
+     m_transferState.y = command.trxpos.dsay;
+@@ -3304,6 +3350,9 @@
+ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    if(auto *p=ufe_layer::live; p && ufe_layer::isTextureUpload(m_transfer)) {
++        p->invalidateImages();
++    } else ResolveGxmUnlocked();
+     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
+         return;
+     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
+@@ -3658,6 +3707,7 @@
+ uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    ResolveGxmUnlocked();
+     if (!dst || maxBytes == 0u || m_localToHostReadPos >= m_localToHostBuffer.size())
+         return 0u;
+     const size_t count = std::min<size_t>(maxBytes, m_localToHostBuffer.size() - m_localToHostReadPos);
+@@ -3670,6 +3720,7 @@
+ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    ResolveGxmUnlocked();
+     if (!m_vram || context.frame.fbw == 0u)
+         return false;
+ 
+@@ -3859,6 +3910,7 @@
+         primary.frame.psm==GS_PSM_CT32 && primary.frame.fbw==10u)
+     {
+         std::lock_guard<std::mutex> hold(m_mutex);
++        ResolveGxmUnlocked();
+         if (!m_vram) return {};
+         if (m_vramSize>=GSMem::MEMORY_SIZE)
+         {
+@@ -3884,6 +3936,7 @@
+ #endif
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
++        ResolveGxmUnlocked();
+         if (!m_vram)
+             return {};
+         for (size_t page = 0; page < kVramPageCount;)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2871,6 +2871,9 @@
+     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
+ }
+ 
++extern "C" bool ufeSceneOpen();
++extern "C" bool ufeSceneHealthy();
++extern "C" void ufeSceneClose();
+ void PS2Runtime::run()
+ {
+     m_stopRequested.store(false, std::memory_order_relaxed);
+@@ -2956,6 +2959,15 @@
+ #if defined(PLATFORM_VITA)
+     // Keep the closure alive until pthread_join. This is a native ARM stack,
+     // independent of the guest EE stack and the separate raster worker.
++    const bool gpuReady=ufeSceneOpen();
++    if(!gpuReady) {
++        vita_startup::diagnosticMarker("gxm-abort-start",1u);
++        ufeSceneClose();
++        ps2_stubs::clearPadOverrideState();
++        UnloadTexture(frameTex);
++        CloseWindow();
++        return;
++    }
+     pthread_t gameThread{};
+     pthread_attr_t workerAttr;
+     vita_startup::diagnosticMarker("run-worker-request", static_cast<uint32_t>(workerStackBytes));
+@@ -2980,7 +2992,7 @@
+ #endif
+ 
+ #if defined(PLATFORM_VITA)
+-    vita_startup::diagnosticMarker("showcase-route", 710u);
++    vita_startup::diagnosticMarker("showcase-route", 714u);
+     uint32_t nextProgressSecond = 15u;
+     constexpr std::array<uint32_t, 14> benchmarkTicks{120u, 240u, 360u, 450u, 460u, 600u, 750u, 836u, 900u, 1100u, 1350u, 1410u, 1750u, 2000u};
+     size_t nextBenchmarkTick = 0u;
+@@ -3014,6 +3026,11 @@
+     uint64_t tick = 0;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
++        if(!ufeSceneHealthy()) {
++            vita_startup::diagnosticMarker("gxm-abort-frame",1u);
++            requestStop();
++            break;
++        }
+ #if defined(PLATFORM_VITA)
+         SceCtrlData controller{};
+         const int controllerResult = sceCtrlPeekBufferPositive(0, &controller, 1);
+@@ -3072,7 +3089,9 @@
+         });
+ #if defined(PLATFORM_VITA)
+         const uint64_t guestTick = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
+-        if (benchmarkInput && guestTick >= 1800u)
++        const uint64_t inputProgress=std::min(guestTick,
++            uint64_t(vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed))+18u);
++        if (benchmarkInput && guestTick >= 1800u && inputProgress >= 1800u)
+         {
+             ps2_stubs::clearPadOverrideState();
+             benchmarkInput = false;
+@@ -3205,6 +3224,7 @@
+             sample("gs-convert-us", vita_startup::gsConvertUs.load(std::memory_order_relaxed));
+             sample("frame-present-us", framePresentUs);
+             sample("vsync", static_cast<uint32_t>(m_memory.gs().vsyncTick.load(std::memory_order_acquire)));
++            sample("pad-progress",uint32_t(inputProgress));
+             sample("scene", vita_startup::guestScene.load(std::memory_order_relaxed));
+             sample("pc", m_debugPc.load(std::memory_order_relaxed));
+             const auto ee = m_eeScheduler->snapshot();
+@@ -3240,7 +3260,7 @@
+             const uint32_t period=second>=360u ? 120u : 30u;
+             nextProgressSecond = (second / period + 1u) * period;
+         }
+-        if (second >= manualLimit || guestTick >= 1860u)
++        if (second >= manualLimit || (guestTick >= 1860u && inputProgress >= 1860u))
+         {
+             vita_startup::diagnosticMarker("showcase-stop-tick", static_cast<uint32_t>(guestTick));
+             vita_startup::diagnosticMarker("trace-time-complete", second);
+@@ -3358,6 +3378,7 @@
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
++    ufeSceneClose();
+     UnloadTexture(frameTex);
+     CloseWindow();
+ 

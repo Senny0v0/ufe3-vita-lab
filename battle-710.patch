@@ -1,0 +1,3918 @@
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -821,13 +821,29 @@
+         const auto polls = std::min<uint64_t>(limit, (iop.idleUntilCycle - iop.totalCycles) / step);
+         if (polls < 2u)
+             return 0u;
+-        const uint64_t target = iop.totalCycles + polls * step;
+-        // The regular path calls SPU2 once at the start of each step. Refuse
+-        // the batch before mutating either clock if even one block is due.
+-        if (!iop.memory.advanceSpu2ClockIfIdle(target - step))
+-            return 0u;
+-        iop.totalCycles = target;
+-        return static_cast<uint32_t>(polls);
++        const uint64_t start = iop.totalCycles;
++        // SPU2 is checked at the start of each four-cycle step. A due ADPCM
++        // block only rules out the suffix of this idle window. The clock
++        // helper is monotone: failures don't mutate it, successes only write
++        // m_spuNow. Probe forward from the last successful endpoint. Leave
++        // the step that services the block to the ordinary scheduler.
++        uint64_t accepted = polls;
++        if (!iop.memory.advanceSpu2ClockIfIdle(start + (polls - 1u) * step))
++        {
++            uint64_t rejected = polls;
++            accepted = 1u; // Never commit a one-poll batch.
++            while (accepted + 1u < rejected)
++            {
++                const uint64_t mid = (accepted + rejected) / 2u;
++                if (iop.memory.advanceSpu2ClockIfIdle(start + (mid - 1u) * step))
++                    accepted = mid;
++                else
++                    rejected = mid;
++            }
++            if (accepted == 1u) return 0u;
++        }
++        iop.totalCycles = start + accepted * step;
++        return static_cast<uint32_t>(accepted);
+     }
+ 
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -15,10 +15,20 @@
+     void Initialize(uint8_t *vram, uint32_t vramSize) override;
+     void Reset() override;
+ 
++    // Only for one state-invariant packed tag decoded under m_stateMutex.
++    template<class Emit> void WithTriangles(Emit emit)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        emit([this](const GSPrimitiveBatch &batch) {
++            if (m_vram) DrawTriangle(batch);
++        });
++    }
++
+     void Submit(const GSPrimitiveBatch &batch) override;
+     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
+     void BeginTransfer(const GSTransferCommand &command) override;
+     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
++    uint32_t UploadMacroblockRun(const uint8_t *data, uint32_t sizeBytes, GSTransferCommand &command);
+ 
+     void Flush() override;
+     void TextureFlush() override;
+diff --git a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+@@ -0,0 +1,210 @@
++#pragma once
++// Optional synchronous VIF1 windows with ordered overlap of VU computation
++// and vertex-only GS packets. The worker never accesses EE or VU storage.
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <cfenv>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <pthread.h>
++
++namespace gs_stream {
++using Sink=void(*)(void*,const uint8_t*,uint32_t);
++inline std::atomic<uint32_t> packets{0}, pages{0}, fallback{0};
++// Accept only complete packed tags. Register lists, images, transfer
++// control, SIGNAL and FINISH all use the calling thread after a barrier.
++inline bool geometryOnly(const uint8_t *data,uint32_t bytes) noexcept {
++    if (!data || bytes<16u || bytes>16384u || (bytes&15u)) return false;
++    while (bytes) {
++        uint64_t lo,hi;
++        std::memcpy(&lo,data,8);
++        std::memcpy(&hi,data+8,8);
++        if ((lo>>58)&3u) return false;
++        const uint32_t nreg=lo>>60 ? uint32_t(lo>>60) : 16u;
++        const uint32_t size=16u+16u*uint32_t(lo&32767u)*nreg;
++        if (size>bytes) return false;
++        for (uint32_t i=0;i<nreg;++i) {
++            const unsigned reg=hi&15u;
++            // Packed TEX0/CLAMP and A+D writes to private GS draw state
++            // are ordered with the vertices. Transfers start at 0x50.
++            // Inspect every loop, including the second and later A+D.
++            if (reg==14u) {
++                const unsigned loops=unsigned(lo&32767u);
++                for(unsigned j=0;j<loops;++j)
++                    if(data[16u+(j*nreg+i)*16u+8u]>=0x50u) return false;
++            } else if (reg==11u) return false;
++            hi>>=4;
++        }
++        bytes-=size;
++        data+=size;
++    }
++    return true;
++}
++class Window;
++class Session {
++    static constexpr uint32_t capacity=4u, entries=16u;
++    struct alignas(16) Page {
++        uint32_t count=0, used=0;
++        int mode=FE_TONEAREST;
++        uint32_t size[entries];
++        alignas(16) uint8_t payload[24576];
++    };
++    struct Work {
++        std::mutex gate;
++        std::condition_variable ready,free;
++        bool stop=false, initialized=false, supported=false;
++        uint32_t pending=0;
++        Page ring[capacity];
++        pthread_t thread{};
++    };
++    const void *owner;
++    void *context;
++    Sink sink;
++    static inline thread_local Session *bound=nullptr;
++    Session *previous;
++    std::unique_ptr<Work> work;
++    bool attempted=false, posted=false;
++    uint32_t writing=0;
++    unsigned depth=0;
++    friend class Window;
++    void draw(Page &page) {
++        auto p=page.payload;
++        for (uint32_t n=0; n<page.count; ++n) {
++            sink(context,p,page.size[n]);
++            p+=page.size[n];
++        }
++    }
++    static void *entry(void *p) {
++        static_cast<Session*>(p)->worker();
++        return nullptr;
++    }
++    void worker() {
++        auto &w=*work;
++        uint32_t reading=0;
++        std::unique_lock<std::mutex> lock(w.gate);
++        w.supported=std::fesetround(FE_TOWARDZERO)==0 && std::fegetround()==FE_TOWARDZERO
++                 && std::fesetround(FE_TONEAREST)==0 && std::fegetround()==FE_TONEAREST;
++        w.initialized=true;
++        w.free.notify_one();
++        if (!w.supported) return;
++        int mode=FE_TONEAREST;
++        for (;;) {
++            w.ready.wait(lock,[&]{return w.pending || w.stop;});
++            if (!w.pending) break;
++            auto &page=w.ring[reading];
++            lock.unlock();
++            if (page.mode!=mode) {std::fesetround(page.mode);mode=page.mode;}
++            draw(page);
++            packets.fetch_add(page.count,std::memory_order_relaxed);
++            pages.fetch_add(1u,std::memory_order_relaxed);
++            reading=(reading+1u)%capacity;
++            lock.lock();
++            --w.pending;
++            if (!w.pending || w.pending==capacity-1u) w.free.notify_one();
++        }
++    }
++    bool start() {
++        if (attempted) return bool(work);
++        attempted=true;
++        work.reset(new(std::nothrow) Work);
++        if (!work) return false;
++        pthread_attr_t a;
++        if (pthread_attr_init(&a)) {work.reset();return false;}
++        bool ok=pthread_attr_setstacksize(&a,512u*1024u)==0 &&
++                pthread_create(&work->thread,&a,entry,this)==0;
++        pthread_attr_destroy(&a);
++        if (!ok) {work.reset();return false;}
++        std::unique_lock<std::mutex> lock(work->gate);
++        work->free.wait(lock,[&]{return work->initialized;});
++        if (work->supported) return true;
++        lock.unlock();
++        pthread_join(work->thread,nullptr);
++        work.reset();
++        return false;
++    }
++    void publish() {
++        auto &w=*work;
++        std::unique_lock<std::mutex> lock(w.gate);
++        if (++w.pending==1u) w.ready.notify_one();
++        posted=true;
++        writing=(writing+1u)%capacity;
++        if (w.pending==capacity)
++            w.free.wait(lock,[&]{return w.pending<capacity;});
++        w.ring[writing].count=w.ring[writing].used=0u;
++    }
++    bool push(const uint8_t *p,uint32_t bytes) {
++        const int mode=std::fegetround();
++        if (mode!=FE_TONEAREST && mode!=FE_TOWARDZERO) return false;
++        if (!start()) return false;
++        const auto &old=work->ring[writing];
++        if (old.count && (old.mode!=mode || old.used+bytes>sizeof(old.payload))) publish();
++        auto &page=work->ring[writing];
++        page.mode=mode;
++        std::memcpy(page.payload+page.used,p,bytes);
++        page.used+=bytes;
++        page.size[page.count++]=bytes;
++        if (page.count==entries) publish();
++        return true;
++    }
++    void waitForRaster()
++    {
++        if (!work) return;
++        auto &cur=work->ring[writing];
++        if (cur.count) {
++            if (!posted) {
++                // Very small batches do not warrant a kernel wakeup.
++                const int save=std::fegetround();
++                if (cur.mode!=save) std::fesetround(cur.mode);
++                draw(cur);
++                if (cur.mode!=save) std::fesetround(save);
++                fallback.fetch_add(cur.count,std::memory_order_relaxed);
++                cur.count=cur.used=0u;
++                return;
++            }
++            publish();
++        }
++        if (posted) {
++            std::unique_lock<std::mutex> lock(work->gate);
++            work->free.wait(lock,[&]{return !work->pending;});
++            posted=false;
++        }
++    }
++public:
++    Session(const void *token,void *ctx,Sink fn):owner(token),context(ctx),sink(fn),previous(bound) {
++        if (previous) previous->waitForRaster();
++        bound=this;
++    }
++    Session(const Session&)=delete;
++    Session &operator=(const Session&)=delete;
++    ~Session() {
++        waitForRaster();
++        bound=previous;
++        if (!work) return;
++        {
++            std::lock_guard<std::mutex> lock(work->gate);
++            work->stop=true;
++        }
++        work->ready.notify_one();
++        pthread_join(work->thread,nullptr);
++    }
++    static bool submit(const void *token,bool immediate,const uint8_t *data,uint32_t bytes) {
++        Session *q=bound;
++        if (!q || !q->depth || !q->owner || q->owner!=token) return false;
++        if (immediate && geometryOnly(data,bytes) && q->push(data,bytes)) return true;
++        q->waitForRaster();
++        return false;
++    }
++};
++// Never let outstanding draws outlive the VIF1 transfer, the VBlank
++// boundary or the paced EE execution window.
++class Window {
++    Session *q=Session::bound;
++public:
++    Window(){if(q) {if(q->depth)q->waitForRaster();++q->depth;}}
++    Window(const Window&)=delete;
++    ~Window(){if(q){q->waitForRaster();--q->depth;}}
++};
++}
+diff --git a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+--- a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
++++ b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+@@ -15,6 +15,14 @@
+         void Invalidate() noexcept
+         {
+             m_pageBase = UINT32_MAX;
++        }
++
++        // The software rasterizer can sample stable, disjoint VRAM directly
++        // after a miss. Never retain this pointer across a Resolve or flush.
++        const uint8_t* Resident(uint32_t& pageBase) const noexcept
++        {
++            pageBase=m_pageBase;
++            return m_pageBase==UINT32_MAX ? nullptr : m_bytes.data();
+         }
+ 
+         // byteAddress is the wrapped, swizzled VRAM address. The returned
+diff --git a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+--- a/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
++++ b/ps2xRuntime/include/runtime/gs/ps2_gif_arbiter.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdint>
+ #include <functional>
++#include <utility>
+ #include <vector>
+ 
+ enum class GifPathId : uint8_t
+@@ -32,6 +33,28 @@
+ 
+     void submit(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool path2DirectHl = false);
+ 
++    // A completed, unmasked PATH3 chain is owned by the DMA queue.
++    // Moving it retains the FIFO ordering, including DIRECTHL priority.
++    void submitOwnedPath3(std::vector<uint8_t> &&data)
++    {
++        if (!m_processFn || data.size() < 16u || data.size() > UINT32_MAX) return;
++        GifArbiterPacket pkt;
++        pkt.pathId = GifPathId::Path3;
++        pkt.path3Image = isImagePacket(data.data(), static_cast<uint32_t>(data.size()));
++        pkt.data = std::move(data);
++        m_queue.push_back(std::move(pkt));
++    }
++
++    // An immediate PATH1 producer owns its complete, stable packet
++    // through the synchronous GS callback. Pending packets, including
++    // DIRECTHL or masked transfers, still use the original ordering.
++    bool deliverImmediatePath1(const uint8_t *src, uint32_t size)
++    {
++        if (!m_queue.empty() || !m_processFn || !src || size < 16u) return false;
++        m_processFn(src, size);
++        return true;
++    }
++
+     void drain();
+     bool empty() const { return m_queue.empty(); }
+ 
+diff --git a/ps2xRuntime/include/runtime/vu_replay.h b/ps2xRuntime/include/runtime/vu_replay.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/vu_replay.h
+@@ -0,0 +1,110 @@
++#pragma once
++#include "runtime/ps2_vu1.h"
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <new>
++#include <type_traits>
++
++// Exact result reuse for the registered pure VU1 AOT programs only.
++// Association by position is a lookup hint. Always validate the program,
++// architectural input and all 16 KiB before consuming an entry. No PC skip,
++// no hashes, no display caching. GS commands execute on every replay.
++namespace vu_replay {
++static_assert(std::is_trivially_copyable_v<VU1State> && std::is_standard_layout_v<VU1State>);
++inline std::atomic<uint32_t> hits{},savedPairs{},blocks{},overflow{};
++struct Tape {
++    static constexpr uint32_t memory=16384u;
++    VU1State out;
++    uint64_t pairs;
++    uint32_t used,count;
++    uint16_t lengths[192];
++    alignas(16) uint8_t input[memory],output[memory],packets[12288];
++};
++class Session {
++    struct Slot {
++        Vu1AotProgram program=nullptr;
++        VU1State in;
++        std::unique_ptr<Tape> tape;
++        bool valid=false;
++    };
++    static constexpr unsigned limit=224;
++    static_assert(limit*(sizeof(Slot)+sizeof(Tape))<11u*1024u*1024u);
++    std::unique_ptr<Slot[]> slots;
++    bool started=false,full=false;
++    uint64_t tick=~uint64_t(0);
++    uint32_t serial=0;
++    Slot *capture=nullptr;
++    Session *prev;
++public:
++    static inline thread_local Session *current=nullptr;
++    Session():prev(current){ current=this; }
++    ~Session(){ current=prev; }
++    Session(const Session&)=delete;
++    static bool identical(const VU1State &x,const VU1State &y) {
++        // The emitter only writes cycles for debug tracing. The caller
++        // always replaces it with the actual current cycle on return.
++        constexpr size_t at=offsetof(VU1State,cycles),after=at+sizeof(x.cycles);
++        return std::memcmp(&x,&y,at)==0 &&
++               std::memcmp(reinterpret_cast<const uint8_t*>(&x)+after,
++                           reinterpret_cast<const uint8_t*>(&y)+after,sizeof(x)-after)==0;
++    }
++    const Tape* begin(uint64_t now,Vu1AotProgram program,const VU1State &regs,const uint8_t *mem) {
++        capture=nullptr;
++        if (!started) {slots.reset(new(std::nothrow) Slot[limit]);started=true;}
++        if (!slots || !program) return nullptr;
++        if (tick!=now) {tick=now;serial=0;}
++        if (serial>=limit) return nullptr;
++        Slot &s=slots[serial++];
++        if (s.program!=program || !identical(s.in,regs)) {
++            // Do not copy any RAM while the input registers keep changing.
++            s.program=program;
++            s.valid=false;
++            std::memcpy(&s.in,&regs,sizeof(regs));
++            return nullptr;
++        }
++        if (!s.tape && !full) {
++            s.tape.reset(new(std::nothrow) Tape);
++            if (!s.tape) full=true;
++            else blocks.fetch_add(1u,std::memory_order_relaxed);
++        }
++        if (!s.tape) return nullptr;
++        auto &t=*s.tape;
++        if (s.valid && !std::memcmp(mem,t.input,Tape::memory)) {
++            hits.fetch_add(1u,std::memory_order_relaxed);
++            savedPairs.fetch_add(uint32_t(t.pairs),std::memory_order_relaxed);
++            return &t;
++        }
++        s.valid=false;
++        std::memcpy(t.input,mem,Tape::memory);
++        t.count=t.used=0;
++        capture=&s;
++        return nullptr;
++    }
++    void cancel(){capture=nullptr;}
++    void push(const uint8_t *data,uint32_t len) {
++        if (!capture) return;
++        auto &t=*capture->tape;
++        if (!data || !len || (len&15u) || len>sizeof(t.packets)-t.used ||
++            t.count>=sizeof(t.lengths)/sizeof(t.lengths[0])) {
++            overflow.fetch_add(1u,std::memory_order_relaxed);
++            cancel();
++            return;
++        }
++        std::memcpy(t.packets+t.used,data,len);
++        t.lengths[t.count++]=uint16_t(len);
++        t.used+=len;
++    }
++    void finish(const VU1State &state,const uint8_t *data,uint64_t pairs) {
++        if (!capture) return;
++        auto &t=*capture->tape;
++        std::memcpy(&t.out,&state,sizeof(state));
++        std::memcpy(t.output,data,Tape::memory);
++        t.pairs=pairs;
++        capture->valid=true;
++        capture=nullptr;
++    }
++};
++}
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -75,7 +75,9 @@
+         if (!ctx || !ram || ctx->in_delay_slot || (ctx->pc & 3u) != 0u ||
+             ctx->pc > PS2_RAM_SIZE - sizeof(code))
+             return false;
+-        std::memcpy(code, ram + ctx->pc, sizeof(code));
++        std::memcpy(&code[0], ram + ctx->pc, sizeof(uint32_t));
++        if ((code[0] >> 26) != 0x24u) return false;
++        std::memcpy(code + 1, ram + ctx->pc + 4u, sizeof(code) - 4u);
+         const uint32_t rt = (code[0] >> 16) & 31u;
+         const uint32_t rs = (code[0] >> 21) & 31u;
+         // LBU rt,disp(rs); NOP x4; BEQ rt,zero,-6; NOP
+@@ -85,6 +87,57 @@
+             return false;
+         const uint32_t addr = GPR_U32(ctx, rs) + static_cast<int16_t>(code[0]);
+         return addr < PS2_RAM_SIZE && !PS2Runtime::isSpecialAddress(addr) && ram[addr] == 0u;
++    }
++
++    // At this back edge, repeated equal adjacent words take the read-only
++    // branch. The intervening store block must never be executed in a batch.
++    // Decode the reachable instructions, not the address of a game function.
++    uint32_t equalPairRun(const R5900Context *ctx, const uint8_t *ram, uint32_t limit) noexcept
++    {
++        if (limit < 2u || !ctx || !ram || ctx->in_delay_slot || (ctx->pc & 3u) != 0u ||
++            ctx->pc > PS2_RAM_SIZE - 13u * sizeof(uint32_t))
++            return 0u;
++        const uint8_t *p = ram + ctx->pc;
++        uint32_t head, cond[3], tail[3];
++        std::memcpy(&head, p, 4);
++        // lw t7,4(s0) / lw t6,0(s0) / beq t7,t6,+7 / addiu t5,t5,1.
++        if (head != 0x8e0f0004u) return 0u;
++        std::memcpy(cond, p + 4, sizeof(cond));
++        std::memcpy(tail, p + 40, sizeof(tail));
++        if (cond[0] != 0x8e0e0000u || cond[1] != 0x11ee0007u || cond[2] != 0x25ad0001u ||
++            (tail[0] >> 16) != 0x29afu || tail[1] != 0x15e0fff4u || tail[2] != 0x26100008u)
++            return 0u;
++        // slti t7,t5,max / bnez t7,loop / addiu s0,s0,8. Keep the last
++        // iteration on the slow path, even if all remaining elements match.
++        const int max = int16_t(tail[0]);
++        const uint32_t count = GPR_U32(ctx, 13);
++        const uint32_t addr = GPR_U32(ctx, 16);
++        if (max < 3 || count >= uint32_t(max - 2) || (addr & 3u) != 0u ||
++            addr > PS2_RAM_SIZE - 16u || PS2Runtime::isSpecialAddress(addr))
++            return 0u;
++        limit = std::min({limit, uint32_t(max - 1) - count, uint32_t(PS2_RAM_SIZE - addr) / 8u});
++        if (PS2Runtime::isSpecialAddress(addr + limit * 8u - 1u)) return 0u;
++        uint32_t i = 0;
++        for (; i < limit; ++i)
++        {
++            uint32_t pair[2];
++            std::memcpy(pair, ram + addr + 8u*i, sizeof(pair));
++            if (pair[0] != pair[1]) break;
++        }
++        return i;
++    }
++
++    void finishPairRun(R5900Context *ctx, const uint8_t *ram, uint32_t n) noexcept
++    {
++        const uint32_t next = GPR_U32(ctx, 16) + n * 8u;
++        const uint32_t count = GPR_U32(ctx, 13) + n;
++        uint32_t word;
++        std::memcpy(&word, ram + next - 8u, 4);
++        SET_GPR_S32(ctx, 13, count);
++        SET_GPR_S32(ctx, 14, word);
++        SET_GPR_U64(ctx, 15, 1u);
++        SET_GPR_S32(ctx, 16, next);
++        ctx->branch_pc = ctx->pc + 44u;
+     }
+ 
+     template <typename Map>
+@@ -499,33 +552,45 @@
+ {
+     accountCycles(cycles);
+ 
+-    // One executor owns EE RAM. Coalesce only already-taken back edges while
+-    // that executor is polling a byte and the IOP has no work. Check at most
+-    // once per 16 ordinary back edges to keep unrelated loops inexpensive.
++    // One executor owns EE RAM. Stop the batch before each interrupt, timer,
++    // other scheduled work or IOP wakeup. All other loops run normally.
+     static_assert(kGeneratedCheckpointCycles == 32u);
+-    if (cycles == kGeneratedCheckpointCycles && (m_eeCycle & 511u) < cycles &&
++    if (cycles == kGeneratedCheckpointCycles &&
+         !m_insideInterrupt && isExecutingGuest() && m_sliceEndCycle > m_eeCycle &&
+         !m_checkpointPending.load(std::memory_order_acquire) &&
+-        !m_stopRequested.load(std::memory_order_acquire) &&
+-        waitingOnRamByte(currentContext(), m_rdram))
+-    {
+-        const uint64_t deadline = std::min(m_sliceEndCycle, m_nextDeadlineCycle.load(std::memory_order_acquire));
+-        if (deadline > m_eeCycle)
+-        {
+-            const uint64_t budget = std::min({deadline - m_eeCycle, uint64_t{65536u},
+-                                               m_runtime.memory().cyclesUntilNextEeTimerInterrupt()});
+-            const uint32_t merged = m_runtime.m_iopSubsystem->advanceIdlePolls(
+-                static_cast<uint32_t>(budget / kGeneratedCheckpointCycles));
+-            if (merged != 0u)
++        !m_stopRequested.load(std::memory_order_acquire))
++    {
++        // Most 32-cycle checkpoints do not start a poll. Avoid the
++        // timer deadline scan and 64-bit divisions for ordinary blocks.
++        // Keep both complete loop decoders and every deadline check below.
++        auto *ctx = currentContext();
++        uint32_t first = 0;
++        if (ctx && m_rdram && !ctx->in_delay_slot && (ctx->pc & 3u)==0u &&
++            ctx->pc<=PS2_RAM_SIZE-sizeof(first))
++            std::memcpy(&first,m_rdram+ctx->pc,sizeof(first));
++        if ((first>>26)==0x24u || first==0x8e0f0004u)
++        {
++            const uint64_t deadline = std::min(m_sliceEndCycle, m_nextDeadlineCycle.load(std::memory_order_acquire));
++            if (deadline > m_eeCycle)
+             {
+-                const uint32_t elapsed = merged * kGeneratedCheckpointCycles;
+-                m_eeCycle += elapsed;
+-                m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+-                if (m_pendingEeTimerInterrupts != 0u)
+-                    m_checkpointPending.store(true, std::memory_order_release);
++                const uint64_t budget = std::min({deadline - m_eeCycle, uint64_t{65536u},
++                                                   m_runtime.memory().cyclesUntilNextEeTimerInterrupt()});
++                const bool waiting = waitingOnRamByte(ctx, m_rdram);
++                const uint32_t limit = static_cast<uint32_t>(budget / kGeneratedCheckpointCycles);
++                const uint32_t allowed = waiting ? limit : equalPairRun(ctx, m_rdram, limit);
++                const uint32_t merged = allowed >= 2u ? m_runtime.m_iopSubsystem->advanceIdlePolls(allowed) : 0u;
++                if (merged != 0u)
++                {
++                    if (!waiting) finishPairRun(ctx, m_rdram, merged);
++                    const uint32_t elapsed = merged * kGeneratedCheckpointCycles;
++                    m_eeCycle += elapsed;
++                    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
++                    if (m_pendingEeTimerInterrupts != 0u)
++                        m_checkpointPending.store(true, std::memory_order_release);
+ #if defined(PLATFORM_VITA)
+-                vita_startup::eeIdlePollsMerged.fetch_add(merged, std::memory_order_relaxed);
++                    vita_startup::eeIdlePollsMerged.fetch_add(merged, std::memory_order_relaxed);
+ #endif
++                }
+             }
+         }
+     }
+@@ -2099,6 +2164,8 @@
+             uint32_t scene;
+             std::memcpy(&scene, m_rdram + 0x0042ab5cu, sizeof(scene));
+             vita_startup::guestScene.store(scene, std::memory_order_relaxed);
++            extern void publishGuestPicture(PS2Runtime &, uint64_t, uint32_t);
++            publishGuestPicture(m_runtime, m_vsyncTick, scene);
+         }
+ #endif
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -7,6 +7,7 @@
+ #include "runtime/ee_scheduler.h"
+ #if defined(PLATFORM_VITA)
+ #include "vita_startup_trace.h"
++extern "C" uint16_t readManualKeys(uint64_t,uint16_t);
+ #endif
+ 
+ namespace ps2_stubs
+@@ -215,7 +216,7 @@
+             {
+                 std::vector<PadScriptEntry> parsed;
+ #if defined(PLATFORM_VITA)
+-                const char *env = vita_startup::benchmarkPadScript;
++                const char *env = "start@260-279,start@360-379,start@440-459,start@615-626,down@760-768,circle@820-829,circle@934-942,circle@1038-1046,start@1484-1492,start@1560-1568,right@1652-1690,square@1692-1698,square@1704-1712,triangle@1730-1738,circle@1770-1778";
+ #else
+                 const char *env = std::getenv("PS2X_PAD_SCRIPT");
+ #endif
+@@ -387,9 +388,13 @@
+ #if defined(PLATFORM_VITA)
+             if (port == 0 && slot == 0)
+             {
++                if (!useOverride && runtime)
++                {
++                    const auto tick=runtime->eeScheduler().currentVSyncTick();
++                    std::lock_guard<std::mutex> lock(g_padStateMutex);
++                    state.buttons=readManualKeys(tick,state.buttons);
++                }
+                 applyPadScript(state, runtime);
+-                if (!useOverride && vita_startup::nativeStartDown.load(std::memory_order_relaxed))
+-                    setButton(state, kPadBtnStart, true);
+                 vita_startup::padGuestTrace.record((state.buttons & kPadBtnStart) == 0u);
+             }
+ #else
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1,4 +1,10 @@
+ #include <cstdlib>
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++#include <memory>
++#include <optional>
++#include <new>
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_psmct16.h"
+@@ -26,6 +32,15 @@
+ 
+ namespace
+ {
++    // Finite screen coordinates come from unsigned 12.4 fixed point.
++    // For texture coordinates keep libm outside the signed integer domain.
++    inline int floorCoord(float x)
++    {
++        if (!(x>=-2147483648.0f && x<2147483648.0f))
++            return static_cast<int>(std::floor(x));
++        const int whole=static_cast<int>(x);
++        return whole-int(float(whole)>x);
++    }
+     float fabsQ(float q)
+     {
+         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
+@@ -502,6 +517,44 @@
+     {
+         constexpr uint32_t blockWidth = 8u;
+         constexpr uint32_t blockMask = blockWidth - 1u;
++        if (!((originX | originY | width | height) & blockMask)) {
++            // A whole aligned CT32 block consists of four row pairs. Load
++            // each pair once, deinterleave 64-bit groups and apply the same
++            // alpha mask as the per-row fallback. Rows keep their host stride.
++            using P = uint32_t __attribute__((vector_size(16)));
++            constexpr uint32_t stride = kHostFrameWidth * 4u;
++            for (uint32_t y=0; y<height; y+=8u) {
++                for (uint32_t x=0; x<width; x+=8u) {
++                    const uint32_t addr = GSPSMCT32::addrPSMCT32(base,fbw,originX+x,originY+y);
++                    const auto *tile = vram + (addr & (GSMem::MEMORY_SIZE - 256u));
++                    auto *out = output + y*stride + x*4u;
++                    for (uint32_t row=0; row<8u; row+=2u) {
++                        for (uint32_t k=0; k<2u; ++k) {
++                            const auto *src=tile+row*32u+k*32u;
++#if defined(__ARM_NEON)
++                            // Select whole 64-bit pairs. A generic shuffle may
++                            // otherwise compile to four VTBLs for every 8 pixels.
++                            const auto a=vld1q_u8(src), b=vld1q_u8(src+16u);
++                            const auto mask=vreinterpretq_u8_u32(vdupq_n_u32(alphaMask));
++                            const auto top=vcombine_u8(vget_low_u8(a),vget_low_u8(b));
++                            const auto bottom=vcombine_u8(vget_high_u8(a),vget_high_u8(b));
++                            vst1q_u8(out+row*stride+k*16u,vorrq_u8(top,mask));
++                            vst1q_u8(out+(row+1u)*stride+k*16u,vorrq_u8(bottom,mask));
++#else
++                            P a,b;
++                            std::memcpy(&a,src,16);
++                            std::memcpy(&b,src+16u,16);
++                            const P top = __builtin_shufflevector(a,b,0,1,4,5) | alphaMask;
++                            const P bottom = __builtin_shufflevector(a,b,2,3,6,7) | alphaMask;
++                            std::memcpy(out+row*stride+k*16u,&top,16);
++                            std::memcpy(out+(row+1u)*stride+k*16u,&bottom,16);
++#endif
++                        }
++                    }
++                }
++            }
++            return;
++        }
+         for (uint32_t y = 0; y < height; ++y)
+         {
+             const uint32_t sourceY = originY + y;
+@@ -620,6 +673,182 @@
+     };
+ 
+     // MODULATE, alpha > 0, RGB32, standard or additive alpha blend.
++    // Exact memoization for full-width PSMT8 texture uploads. The keys
++    // describe a complete transfer, never a game scene. A hit requires
++    // both a byte-for-byte copy of the input and the full affected VRAM
++    // pages (including partial edges) as they were just after the write.
++    // Validation catches any intervening DMA, draw, palette load or wrap.
++    inline bool samePage(const uint8_t *a,const uint8_t *b)
++    {
++#if defined(__ARM_NEON)
++        // This is an equality check: no need to locate the differing byte.
++        uint8x16_t diff=vdupq_n_u8(0);
++        for(unsigned j=0;j<GSMem::GS_PAGE_SIZE;j+=64u) {
++            const auto d0=veorq_u8(vld1q_u8(a+j),vld1q_u8(b+j));
++            const auto d1=veorq_u8(vld1q_u8(a+j+16u),vld1q_u8(b+j+16u));
++            const auto d2=veorq_u8(vld1q_u8(a+j+32u),vld1q_u8(b+j+32u));
++            const auto d3=veorq_u8(vld1q_u8(a+j+48u),vld1q_u8(b+j+48u));
++            diff=vorrq_u8(diff,vorrq_u8(vorrq_u8(d0,d1),vorrq_u8(d2,d3)));
++        }
++        const auto folded=vreinterpret_u32_u8(vorr_u8(vget_low_u8(diff),vget_high_u8(diff)));
++        return !(vget_lane_u32(folded,0) | vget_lane_u32(folded,1));
++#else
++        return std::memcmp(a,b,GSMem::GS_PAGE_SIZE)==0;
++#endif
++    }
++    inline bool sameSource(const uint8_t *a,const uint8_t *b,uint32_t n)
++    {
++#if defined(__ARM_NEON)
++        if(n>=64u && std::memcmp(a,b,32u)!=0) return false;
++        while (n>=GSMem::GS_PAGE_SIZE) {
++            if (!samePage(a,b)) return false;
++            a+=GSMem::GS_PAGE_SIZE; b+=GSMem::GS_PAGE_SIZE;
++            n-=GSMem::GS_PAGE_SIZE;
++        }
++#endif
++        return !n || std::memcmp(a,b,n)==0;
++    }
++
++    inline bool currentSource(GSMem::TexturePageCache &cache,const uint8_t *vram,uint32_t first)
++    {
++        // A miss necessarily reads current VRAM. These callers read only
++        // disjoint source pages and restore the last tap on success.
++        uint32_t resident;
++        const auto *bytes=cache.Resident(resident);
++        return !bytes || resident!=first || samePage(bytes,vram+first);
++    }
++
++    struct IndexedUploadCache
++    {
++        static constexpr uint32_t capacity = 2u * 1024u * 1024u;
++        struct Slot
++        {
++            uint32_t base, pitch, y, length, offset;
++        };
++        std::unique_ptr<uint8_t[]> storage;
++        Slot slots[16]{};
++        uint32_t used = 0, entries = 0;
++        std::atomic_flag busy = ATOMIC_FLAG_INIT;
++
++        template<class Write>
++        bool apply(uint8_t *vram, uint32_t base, uint32_t pitch, uint32_t y, uint32_t height,
++                   const uint8_t *data, uint32_t length, Write write)
++        {
++            if ((base & 31u) || (pitch & 1u) || pitch < 2u || length < 8192u)
++                return false;
++            const uint32_t pagesAcross = pitch >> 1u;
++            const uint32_t first = base / 32u + (y >> 6u) * pagesAcross;
++            const uint32_t end = base / 32u + ((y + height + 63u) >> 6u) * pagesAcross;
++            if (end > GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE || first >= end)
++                return false;
++            const uint32_t footprint = (end - first) * GSMem::GS_PAGE_SIZE;
++            const uint32_t size = length + footprint;
++            if (size > capacity || busy.test_and_set(std::memory_order_acquire))
++                return false;
++            struct Unlock {
++                std::atomic_flag &flag;
++                ~Unlock() { flag.clear(std::memory_order_release); }
++            } unlock{busy};
++            if (!storage)
++            {
++                storage.reset(new(std::nothrow) uint8_t[capacity]);
++                if (!storage) return false;
++            }
++            const auto *screen = vram + first * GSMem::GS_PAGE_SIZE;
++            uint32_t pos = entries;
++            for (uint32_t i = 0; i < entries; ++i)
++            {
++                const auto &s = slots[i];
++                if (s.base != base || s.pitch != pitch || s.y != y || s.length != length)
++                    continue;
++                const auto *input = storage.get() + s.offset;
++                if (sameSource(input, data, length) &&
++                    sameSource(input + length, screen, footprint))
++                    return true;
++                pos = i;
++                break;
++            }
++            if (pos == entries)
++            {
++                if (entries == 16u || used + size > capacity)
++                {
++                    entries = used = pos = 0;
++                }
++                slots[entries++] = {base, pitch, y, length, used};
++                used += size;
++            }
++            auto *input = storage.get() + slots[pos].offset;
++            write();
++            std::memcpy(input, data, length);
++            std::memcpy(input + length, screen, footprint);
++            return true;
++        }
++    };
++
++    // Flat, untextured white fade triangles covering opposite halves of
++    // a 640x224 framebuffer. Keep the two independent draw calls, including
++    // every intermediate framebuffer write and the original alpha.
++    bool drawWhiteFade(uint8_t *vram, uint32_t bytes, const GSPrimitiveBatch &batch,
++                       float x0, float y0, float x1, float y1, float x2, float y2,
++                       int minX, int minY, int maxX, int maxY)
++    {
++        if constexpr (std::endian::native != std::endian::little)
++            return false;
++        const auto &s = batch.state;
++        const auto &ctx = s.context;
++        const auto &v = batch.vertices[2];
++        if (s.prim.tme || s.prim.iip || s.prim.fge || s.pabe ||
++            v.r != 255 || v.g != 255 || v.b != 255 || ctx.frame.psm != GS_PSM_CT32 ||
++            !ctx.zbuf.zmask || ctx.test != 0x3000du || ctx.frame.fbmsk ||
++            (ctx.alpha & 255u) != 0x44u || (ctx.fba & 1u) || ctx.frame.fbw != 10u ||
++            minX || minY || maxX != 639 || maxY != 223 ||
++            bytes < GSMem::MEMORY_SIZE || ctx.frame.fbp + 70u > GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE)
++            return false;
++        const float h = y2;
++        if (h != 224.f && h != 480.f) return false;
++        const bool first = x0 == 0 && y0 == 0 && x1 == 640 && y1 == 0 && x2 == 0;
++        const bool second = x0 == 640 && y0 == 0 && x1 == 0 && y1 == h && x2 == 640;
++        if (!first && !second) return false;
++        const uint32_t alpha = v.a;
++        if (!alpha) return true; // TEST.ATST=GREATER, AREF=0, AFAIL=KEEP
++        const uint32_t frame = framePageBaseToBlock(ctx.frame.fbp);
++        for (uint32_t y = 0; y < 224u; ++y)
++        {
++            // At pixel centres the closest diagonal distances, in numerator
++            // units, are 16 for 640x224 and 80 for 640x480. Both exceed the
++            // original epsilon times triangle area. Keep the 224-row scissor.
++            const uint32_t mid = h == 224.f ?
++                (640u * 224u - 640u * y - 432u + 223u) / 224u :
++                (640u * 480u - 640u * y - 560u + 479u) / 480u;
++            const uint32_t begin = first ? 0u : mid;
++            const uint32_t end = first ? mid : 640u;
++            const auto &columns = GSPSMCT32::columnTable32[y & 7u];
++            for (uint32_t x = begin; x < end;)
++            {
++                auto *block = vram + (GSPSMCT32::addrPSMCT32(frame, 10u, x, y) & ~255u);
++                const uint32_t last = std::min(end, (x | 7u) + 1u);
++                for (; x < last; ++x)
++                {
++                    auto *dst = block + columns[x & 7u] * 4u;
++                    uint32_t color = 0x00ffffffu;
++                    if (s.prim.abe && alpha < 128u)
++                    {
++                        uint32_t old;
++                        std::memcpy(&old, dst, 4u);
++                        const auto mix = [alpha](uint32_t pair, uint32_t mask) {
++                            return pair + ((((mask - pair) * alpha) >> 7u) & mask);
++                        };
++                        color = mix(old & 0xff00ffu, 0xff00ffu) |
++                                (mix((old >> 8u) & 255u, 255u) << 8u);
++                    }
++                    color |= alpha << 24u;
++                    std::memcpy(dst, &color, 4u);
++                }
++            }
++        }
++        return true;
++    }
++
+     inline void writeSpriteColor(uint8_t *dst, uint32_t color, const GSVertex &v, bool neutral, bool additive)
+     {
+         const int alpha = clampU8(((color >> 24) * v.a) >> 7);
+@@ -651,6 +880,34 @@
+         return mix(center, neighbor) | (mix(center >> 8, neighbor >> 8) << 8);
+     }
+ 
++    // Four neighboring centers supply eight destination pixels in the
++    // swizzled CT32 row. With a neutral tint and opaque samples there is
++    // no destination read. Keep the scalar blend for all boundary pixels.
++    inline bool doubleOpaqueGroup(uint8_t *dst, const uint32_t *center)
++    {
++        using Four = uint32_t __attribute__((vector_size(16)));
++        Four left, middle, right;
++        std::memcpy(&left, center-1, 16);
++        std::memcpy(&middle, center, 16);
++        std::memcpy(&right, center+1, 16);
++        const Four bad = (left ^ 0x80000000u) | (middle ^ 0x80000000u) | (right ^ 0x80000000u);
++        if ((bad[0] | bad[1] | bad[2] | bad[3]) & 0xff000000u) return false;
++        const Four rb = (middle & 0x00ff00ffu) * 3u + 0x00020002u;
++        const Four g = (middle & 0x0000ff00u) * 3u + 0x00000200u;
++        const auto mix = [&](Four n) {
++            return (((rb + (n & 0x00ff00ffu)) >> 2u) & 0x00ff00ffu) |
++                   (((g + (n & 0x0000ff00u)) >> 2u) & 0x0000ff00u) | 0x80000000u;
++        };
++        const Four even = mix(left), odd = mix(right);
++        const Four a = __builtin_shufflevector(even,odd,0,4,1,5);
++        const Four b = __builtin_shufflevector(even,odd,2,6,3,7);
++        std::memcpy(dst, &a, 8);
++        std::memcpy(dst+16, reinterpret_cast<const uint8_t*>(&a)+8, 8);
++        std::memcpy(dst+32, &b, 8);
++        std::memcpy(dst+48, reinterpret_cast<const uint8_t*>(&b)+8, 8);
++        return true;
++    }
++
+     bool blitDoubleWidth(uint8_t *vram, GSMem::TexturePageCache &cache, const GSPrimitiveBatch &batch)
+     {
+         if constexpr (std::endian::native != std::endian::little)
+@@ -660,7 +917,7 @@
+         const auto &tex = ctx.tex0;
+         const auto &v0 = batch.vertices[0];
+         const auto &v = batch.vertices[1];
+-        if (tex.psm != GS_PSM_CT32 || tex.tbw != 5u || (tex.tbp0 & 31u) != 0u ||
++        if (tex.psm != GS_PSM_CT32 || tex.tbw != 5u ||
+             state.textureWidth != 512 || state.textureHeight != 256 ||
+             !state.prim.fst || !state.prim.abe || !state.linearFilter ||
+             state.prim.fge || state.pabe || (ctx.fba & 1u) || tex.tfx || !tex.tcc ||
+@@ -671,7 +928,10 @@
+             return false;
+         // Include both the repeat-wrapped left tap at x=511 and the
+         // zero-weight lower row read at y=224. Reject aliases and wrapping.
+-        const uint32_t srcPage = tex.tbp0 / 32u, srcEnd = srcPage + 7u * 5u + 8u;
++        // TBP0 specifies 256-byte blocks. A nonzero block offset may
++        // carry the last tap into an extra physical 8 KiB page.
++        const uint32_t srcPage = tex.tbp0 / 32u;
++        const uint32_t srcEnd = srcPage + 7u * 5u + 8u + ((tex.tbp0 & 31u) != 0u);
+         const uint32_t dstEnd = ctx.frame.fbp + 7u * 10u;
+         constexpr uint32_t pages = GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE;
+         if (srcEnd > pages || dstEnd > pages || !(dstEnd <= srcPage || srcEnd <= ctx.frame.fbp))
+@@ -692,6 +952,7 @@
+             for (uint32_t x = 0; x < 640u; x += 8u)
+             {
+                 auto *block = vram + (GSPSMCT32::addrPSMCT32(frame, 10u, x, y) & ~255u);
++                if (neutral && doubleOpaqueGroup(block + columns[0]*4u, line + x/2u + 1u)) continue;
+                 for (uint32_t i = 0; i < 4u; ++i)
+                 {
+                     const uint32_t index = x / 2u + i + 1u;
+@@ -717,6 +978,9 @@
+         const auto &v0 = batch.vertices[0];
+         const auto &v1 = batch.vertices[1];
+         const bool indexed = tex.psm == GS_PSM_T8;
++        const int vertical = (v1.v >> 4) - (v0.v >> 4);
++        const bool extra = indexed && vertical == height * 2 + 1 &&
++                           area.height == static_cast<uint32_t>(height);
+         if ((!indexed && tex.psm != GS_PSM_CT32) || !state.prim.fst || !state.prim.abe ||
+             !state.linearFilter || state.prim.fge || state.pabe || (ctx.fba & 1u) ||
+             ctx.frame.psm != GS_PSM_CT32 || ctx.frame.fbmsk != 0u || !ctx.zbuf.zmask ||
+@@ -724,8 +988,8 @@
+             tex.tfx != 0u || !tex.tcc || (ctx.clamp & 15u) != 0u ||
+             area.x + area.width > ctx.frame.fbw * 64u || area.y + area.height > 2048u ||
+             width > 1024 || height > 512 ||
+-            (v1.u >> 4) - (v0.u >> 4) != width || (v1.v >> 4) - (v0.v >> 4) != height * 2 ||
+-            state.textureWidth < area.u + area.width || state.textureHeight < area.v + area.height * 2u ||
++            (v1.u >> 4) - (v0.u >> 4) != width || (!extra && vertical != height * 2) ||
++            state.textureWidth < area.u + area.width || state.textureHeight < area.v + area.height * 2u + extra ||
+             !std::has_single_bit(static_cast<uint32_t>(state.textureWidth)) ||
+             !std::has_single_bit(static_cast<uint32_t>(state.textureHeight)) ||
+             tex.tbw < (indexed ? 2u : 1u) || (indexed && area.width * area.height < 128u))
+@@ -739,7 +1003,7 @@
+         const uint32_t pitch = indexed ? (tex.tbw / 2u) : tex.tbw;
+         const uint32_t srcBegin = (tex.tbp0 / 32u) * pageBytes;
+         const uint32_t lastU = std::min<uint32_t>(area.u + area.width, state.textureWidth - 1u);
+-        const uint32_t lastV = area.v + area.height * 2u - 1u;
++        const uint32_t lastV = area.v + area.height * 2u + extra - 1u;
+         const uint32_t srcPages = lastV / srcPageHeight * pitch + lastU / srcPageWidth + 1u;
+         const uint32_t srcEnd = (tex.tbp0 + srcPages * 32u + 31u) / 32u * pageBytes;
+         const uint32_t dstBegin = ctx.frame.fbp * pageBytes;
+@@ -748,6 +1012,912 @@
+                (srcEnd <= dstBegin || dstEnd <= srcBegin);
+     }
+ 
++    // Indexed layers with a stable palette and unchanging source pages
++    // can reuse their filtered colors. The blend still reads the actual
++    // framebuffer on every draw. An entry contains no background pixels.
++    struct IndexedLayerCache
++    {
++        static constexpr uint32_t capacity = 4u * 1024u * 1024u;
++        struct Key
++        {
++            uint32_t base, stride, u, v, width, height, xphase, yphase, tint, extra, additive;
++            bool operator==(const Key &) const = default;
++        };
++        struct Entry
++        {
++            Key key{};
++            uint32_t offset = 0;
++            bool valid = false;
++        };
++        Entry entries[32]{};
++        uint32_t n = 0, used = 0;
++        std::unique_ptr<uint8_t[]> pool;
++        std::atomic_flag busy = ATOMIC_FLAG_INIT;
++
++        // For a <= 128, the original signed shift and addition are exactly
++        // floor((src * a + dst * (128 - a)) / 128). Two 16-bit lanes hold
++        // red and blue without carry. Alpha zero leaves all four bytes alone.
++        static void blendTile(uint8_t *dst, const uint8_t *src)
++        {
++#if defined(__ARM_NEON)
++            const uint8x8_t order={3,3,3,3,7,7,7,7};
++            for (unsigned j=0;j<256u;j+=16u) {
++                const auto s=vld1q_u8(src+j), d=vld1q_u8(dst+j);
++                const auto mix=[&](uint8x8_t v,uint8x8_t old) {
++                    const auto a=vtbl1_u8(v,order);
++                    const auto ia=vsub_u8(vdup_n_u8(128u),a);
++                    return vshrn_n_u16(vmlal_u8(vmull_u8(v,a),old,ia),7);
++                };
++                const auto color=vreinterpretq_u32_u8(vcombine_u8(
++                    mix(vget_low_u8(s),vget_low_u8(d)),mix(vget_high_u8(s),vget_high_u8(d))));
++                const auto alpha=vandq_u32(vreinterpretq_u32_u8(s),vdupq_n_u32(0xff000000u));
++                const auto rgba=vorrq_u32(vandq_u32(color,vdupq_n_u32(0xffffffu)),alpha);
++                vst1q_u8(dst+j,vreinterpretq_u8_u32(vbslq_u32(
++                    vceqq_u32(alpha,vdupq_n_u32(0)),vreinterpretq_u32_u8(d),rgba)));
++            }
++#else
++            using Four = uint32_t __attribute__((vector_size(16)));
++            for (uint32_t j=0; j<256u; j+=16u)
++            {
++                Four s,d;
++                std::memcpy(&s,src+j,16u);
++                std::memcpy(&d,dst+j,16u);
++                const Four a = s >> 24u;
++                const Four inv = 128u - a;
++                const Four rb = (((s & 0xff00ffu) * a + (d & 0xff00ffu) * inv) >> 7u) & 0xff00ffu;
++                const Four g = (((s & 0x00ff00u) * a + (d & 0x00ff00u) * inv) >> 7u) & 0xff00u;
++                const Four out = rb | g | ((s | (d & (a - 1u))) & 0xff000000u);
++                std::memcpy(dst+j,&out,16u);
++            }
++#endif
++        }
++
++        static void addTile(uint8_t *dst, const uint8_t *src)
++        {
++#if defined(__ARM_NEON)
++            for(unsigned j=0;j<256u;j+=16u) {
++                const auto s=vld1q_u8(src+j),d=vld1q_u8(dst+j);
++                const auto sum=vreinterpretq_u32_u8(vqaddq_u8(s,d));
++                const auto alpha=vandq_u32(vreinterpretq_u32_u8(s),vdupq_n_u32(0xff000000u));
++                const auto rgba=vorrq_u32(vandq_u32(sum,vdupq_n_u32(0xffffffu)),alpha);
++                vst1q_u8(dst+j,vreinterpretq_u8_u32(vbslq_u32(
++                    vceqq_u32(alpha,vdupq_n_u32(0)),vreinterpretq_u32_u8(d),rgba)));
++            }
++#else
++            // The 0x48 blend uses the background only after multiplying
++            // and rounding. Cache that contribution, saturate per byte and
++            // leave pixels with a rejected alpha exactly as they were.
++            using Bytes = uint8_t __attribute__((vector_size(16)));
++            using Pixels = uint32_t __attribute__((vector_size(16)));
++            for (uint32_t j=0; j<256u; j+=16u) {
++                Bytes s,d;
++                std::memcpy(&s,src+j,16u);
++                std::memcpy(&d,dst+j,16u);
++                const Bytes sum=s+d;
++                const Bytes sat=sum | (sum < d);
++                Pixels source,old,clamped;
++                std::memcpy(&source,&s,16u);
++                std::memcpy(&old,&d,16u);
++                std::memcpy(&clamped,&sat,16u);
++                const Pixels alpha = source & 0xff000000u;
++                const Pixels out = (alpha == 0u) ? old : (clamped & 0xffffffu) | alpha;
++                std::memcpy(dst+j,&out,16u);
++            }
++#endif
++        }
++
++        static bool decode(const Key &k, const uint8_t *vram, const uint32_t *palette,
++                           const GSVertex &v, uint8_t *pixels, uint8_t *modes,
++                           uint32_t across, uint32_t down)
++        {
++            std::memset(pixels,0,across * down * 256u);
++            for (uint32_t row=0; row<k.height; ++row)
++            {
++                const auto y = row + k.yphase;
++                uint32_t sy=k.v+row*2u, weight=8u;
++                if (k.extra) {
++                    const float ty=(static_cast<float>(row)+0.5f)/float(k.height);
++                    const float texVf=float(k.v)+float(k.height*2u+1u)*ty;
++                    const auto q=static_cast<uint32_t>(texVf*16.f+0.5f)-8u;
++                    sy=q>>4u;
++                    weight=q&15u;
++                }
++                for (uint32_t i=0; i<k.width; ++i)
++                {
++                    const auto x = i + k.xphase, u = k.u + i;
++                    const auto top = palette[vram[GSPSMT8::addrPSMT8(k.base,k.stride,u,sy)]];
++                    const auto bot = palette[vram[GSPSMT8::addrPSMT8(k.base,k.stride,u,sy+1u)]];
++                    uint32_t avg=(top | bot)-(((top^bot)&0xfefefefeu)>>1u);
++                    if (weight!=8u) {
++                        const auto mix=[weight](uint32_t a, uint32_t b) {
++                            constexpr uint32_t mask=0xff00ffu;
++                            return ((((a&mask)*(16u-weight)+(b&mask)*weight+0x80008u)>>4u)&mask);
++                        };
++                        avg=mix(top,bot)|(mix(top>>8u,bot>>8u)<<8u);
++                    }
++                    const uint32_t alpha=clampU8(((avg>>24u)*v.a)>>7u);
++                    if (!k.additive && alpha>128u) return false;
++                    if (!alpha) continue;
++                    const auto modulate=[&](uint32_t sample, uint32_t tint) -> uint8_t {
++                        const uint32_t c=clampU8(((sample&255u)*tint)>>7u);
++                        return k.additive ? clampU8((c*alpha)>>7u) : uint8_t(c);
++                    };
++                    const auto color=pack32(modulate(avg,v.r),modulate(avg>>8,v.g),
++                                            modulate(avg>>16,v.b),uint8_t(alpha));
++                    const auto tile = (y / 8u) * across + x / 8u;
++                    const auto addr = tile * 256u + GSPSMCT32::columnTable32[y & 7u][x & 7u] * 4u;
++                    std::memcpy(pixels+addr,&color,4u);
++                }
++            }
++            for (uint32_t i=0; i<across*down; ++i)
++            {
++                bool clear=true, opaque=true;
++                for (uint32_t j=3; j<256u; j+=4u)
++                {
++                    const uint8_t a = pixels[i*256u+j];
++                    clear &= a==0;
++                    opaque &= a==128u;
++                }
++                modes[i] = clear ? 0u : k.additive ? 3u : opaque ? 1u : 2u;
++            }
++            return true;
++        }
++
++        bool blit(uint8_t *vram, GSMem::TexturePageCache &cache,
++                  const GSPrimitiveBatch &batch, const HalfHeightArea &a, const uint32_t *palette)
++        {
++            if constexpr (std::endian::native != std::endian::little) return false;
++            const auto &ctx = batch.state.context;
++            const auto &tex = ctx.tex0;
++            const auto &v = batch.vertices[1];
++            const auto &v0 = batch.vertices[0];
++            const uint32_t pitch = tex.tbw/2u;
++            const uint32_t extra=((v.v>>4)-(v0.v>>4))&1u;
++            const uint32_t additive=(ctx.alpha&255u)==0x48u;
++            if ((!additive && (ctx.alpha&255u)!=0x44u) || !pitch || (tex.tbp0&31u) ||
++                a.width*a.height<1536u || a.u+a.width>pitch*128u || a.height<2u ||
++                (extra && (v.v>>4)-(v0.v>>4)!=static_cast<int>(a.height*2u+1u)))
++                return false;
++            const uint32_t lastV=a.v+a.height*2u+extra-1u;
++            const uint32_t first = tex.tbp0/32u + (a.v/64u)*pitch + a.u/128u;
++            const uint32_t last = tex.tbp0/32u + (lastV/64u)*pitch + (a.u+a.width-1u)/128u;
++            if (last < first || last >= GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE) return false;
++            const uint32_t bytes = (last-first+1u)*GSMem::GS_PAGE_SIZE;
++            const uint32_t across = ((a.x&7u) + a.width + 7u) / 8u;
++            const uint32_t down = ((a.y&7u) + a.height + 7u) / 8u;
++            const uint32_t size = 1024u + bytes + across*down*256u + ((across*down+15u)&~15u);
++            if (size > capacity || busy.test_and_set(std::memory_order_acquire)) return false;
++            struct Unlock {
++                std::atomic_flag &flag;
++                ~Unlock() { flag.clear(std::memory_order_release); }
++            } unlock{busy};
++            if (!pool)
++            {
++                pool.reset(new(std::nothrow) uint8_t[capacity]);
++                if (!pool) return false;
++            }
++            const uint32_t origin = first * GSMem::GS_PAGE_SIZE;
++            // A prior unflushed write may have left one stale texture page.
++            // Resolve the scalar path's first page. If stale, leave it intact
++            // and replay the original per-tap cache transitions.
++            if (!currentSource(cache,vram,origin))
++                return false;
++            const Key key{tex.tbp0,tex.tbw,a.u,a.v,a.width,a.height,a.x&7u,a.y&7u,
++                          pack32(v.r,v.g,v.b,v.a),extra,additive};
++            uint32_t pos=0;
++            while (pos<n && !(entries[pos].key==key)) ++pos;
++            if (pos==n)
++            {
++                if (n>=32u || used+size>capacity) n=pos=used=0;
++                entries[n++] = {key,used,false};
++                used += size;
++            }
++            auto &entry=entries[pos];
++            auto *stored=pool.get()+entry.offset;
++            auto *pixels=stored+1024u+bytes;
++            auto *modes=pixels+across*down*256u;
++            if (!entry.valid || std::memcmp(stored,palette,1024u)!=0 ||
++                !sameSource(stored+1024u,vram+origin,bytes))
++            {
++                entry.valid=false;
++                if (!decode(key,vram,palette,v,pixels,modes,across,down)) return false;
++                std::memcpy(stored,palette,1024u);
++                std::memcpy(stored+1024u,vram+origin,bytes);
++                entry.valid=true;
++            }
++            const uint32_t frame=framePageBaseToBlock(ctx.frame.fbp);
++            for (uint32_t by=0; by<down; ++by)
++                for (uint32_t bx=0; bx<across; ++bx)
++                {
++                    const uint32_t i=by*across+bx;
++                    if (!modes[i]) continue;
++                    const auto addr=GSPSMCT32::addrPSMCT32(frame,ctx.frame.fbw,(a.x&~7u)+bx*8u,
++                                                            (a.y&~7u)+by*8u);
++                    if (modes[i]==1) std::memcpy(vram+addr,pixels+i*256u,256u);
++                    else if (modes[i]==3u) addTile(vram+addr,pixels+i*256u);
++                    else blendTile(vram+addr,pixels+i*256u);
++                }
++            const uint32_t lastU = (a.u+a.width) & (batch.state.textureWidth-1u);
++            cache.Invalidate();
++            (void)cache.Resolve(vram,GSPSMT8::addrPSMT8(tex.tbp0,tex.tbw,lastU,lastV));
++            return true;
++        }
++    };
++
++    // Reuse the covered samples of repeated, indexed 2D primitives. Store
++    // modulated RGBA before blending. The destination is read afresh each time,
++    // so changing backgrounds and double-buffered draws preserve their order.
++    // The scalar miss also defines edge/tie and floating point rounding rules.
++    struct IndexedPrimitiveCache
++    {
++        static constexpr uint32_t pageSize = GSMem::GS_PAGE_SIZE;
++        static constexpr uint32_t slots = 256;
++        static constexpr uint32_t entryCount = 160;
++        static constexpr uint32_t pixelCapacity = 196608;
++        static constexpr uint32_t none = UINT32_MAX;
++        using Palette = std::array<uint16_t,512>;
++        struct Pixel { uint32_t offset, rgba; };
++        struct VertexKey
++        {
++            float x, y;
++            uint32_t u, v, rgba;
++            bool operator==(const VertexKey &) const = default;
++        };
++        struct Key
++        {
++            uint32_t type,iip,uw,uh,base,psm,csa,csm,clipL,clipR,clipT,clipB,ox,oy;
++            VertexKey v[3];
++            bool operator==(const Key &) const = default;
++        };
++        struct Entry
++        {
++            Key key;
++            Palette clut;
++            uint64_t epoch;
++            uint32_t first, last, offset, count;
++            uint32_t minPage,maxPage;
++            bool valid;
++        };
++        struct Page
++        {
++            uint64_t epoch;
++            uint32_t source;
++        };
++        struct Pool
++        {
++            Page pages[slots]{};
++            uint64_t stamp=0;
++            uint32_t size=0, used=0;
++            Entry entries[entryCount];
++            Pixel pixels[pixelCapacity];
++            uint8_t shadow[slots][pageSize];
++        };
++        std::unique_ptr<Pool> pool;
++        std::atomic_flag busy = ATOMIC_FLAG_INIT;
++
++        struct Capture
++        {
++            IndexedPrimitiveCache *lock=nullptr;
++            Entry *record=nullptr;
++            uint32_t uMask=0, vMask=0, tbp=0, stride=0;
++            bool four=false;
++            Pixel *pixels=nullptr;
++            uint32_t available=0;
++            Capture() = default;
++            Capture(const Capture &)=delete;
++            ~Capture()
++            {
++                if (!lock) return;
++                if (record && record->first!=none)
++                {
++                    record->valid=true;
++                    lock->pool->used+=record->count;
++                }
++                lock->busy.clear(std::memory_order_release);
++            }
++            inline uint32_t page(uint32_t u, uint32_t v) const
++            {
++                // Both indexed formats have 128 texels across a GS page.
++                return (tbp + ((v & vMask) >> (four ? 7u : 6u)) * stride +
++                        ((u & uMask) >> 7u)) * pageSize;
++            }
++            inline void tap(GSMem::TexturePageCache &cache, const uint8_t *vram, uint16_t u, uint16_t v)
++            {
++                // All UVs are unsigned 12.4 and repeat-wrapped. Linear filtering
++                // reads c00 through c11 even for taps with zero weight.
++                if (record->first==none)
++                {
++                    const uint32_t first=page((u-8u)>>4u,(v-8u)>>4u);
++                    if (!currentSource(cache,vram,first))
++                    {
++                        record=nullptr;
++                        return;
++                    }
++                    record->first=first;
++                }
++                record->last=page((u+8u)>>4u,(v+8u)>>4u);
++                const uint32_t u0=((u-8u)>>4u)&uMask, u1=((u+8u)>>4u)&uMask;
++                const uint32_t v0=((v-8u)>>4u)&vMask, v1=((v+8u)>>4u)&vMask;
++                // Include all four taps, even at a wrap in *both* axes.
++                const uint32_t lo=page(std::min(u0,u1),std::min(v0,v1))/pageSize;
++                const uint32_t hi=page(std::max(u0,u1),std::max(v0,v1))/pageSize;
++                record->minPage=std::min(record->minPage,lo);
++                record->maxPage=std::max(record->maxPage,hi);
++            }
++            inline void sample(int x,int y,uint8_t r,uint8_t g,uint8_t b,uint8_t a)
++            {
++                if (!a) return;
++                if (record->count>=available) {
++                    // Avoid an entry that always fails in a small tail.
++                    lock->pool->size=lock->pool->used=0;
++                    record=nullptr;
++                    return;
++                }
++                const auto off=GSPSMCT32::addrPSMCT32(0,10u,x,y);
++                pixels[record->count++]={off,pack32(r,g,b,a)};
++            }
++        };
++
++        static bool possible(const GSPrimitiveBatch &batch, uint32_t area)
++        {
++            if constexpr (std::endian::native != std::endian::little) return false;
++            const auto &s=batch.state;
++            const auto &c=s.context;
++            const auto &t=c.tex0;
++            return s.prim.fst && s.prim.tme && s.prim.abe && !s.prim.fge && !s.pabe &&
++                area>=640u && s.linearFilter && (t.psm==GS_PSM_T8 || t.psm==GS_PSM_T4) &&
++                (t.tbp0&31u)==0 && t.tfx==0 && t.tcc && t.cpsm==GS_PSM_CT32 &&
++                !(c.clamp&15u) && !(c.fba&1u) && c.frame.psm==GS_PSM_CT32 &&
++                c.frame.fbw==10u && !c.frame.fbmsk && c.zbuf.zmask &&
++                c.test==0x3000du && (c.alpha&255u)==0x44u && c.scissor.x1<640u && c.scissor.y1<224u &&
++                c.scissor.x0<=c.scissor.x1 && c.scissor.y0<=c.scissor.y1 &&
++                s.textureWidth>=128 && s.textureWidth<=1024 && s.textureHeight>=128 &&
++                s.textureHeight<=1024 && !(s.textureWidth&(s.textureWidth-1)) &&
++                !(s.textureHeight&(s.textureHeight-1)) && t.tbw*64==s.textureWidth;
++        }
++
++        static void replay(const Pixel *src, uint32_t count, uint8_t *frame)
++        {
++            for (uint32_t i=0;i<count;++i)
++            {
++                auto *out=frame+src[i].offset;
++                const uint32_t s=src[i].rgba;
++                const uint32_t a=s>>24;
++                if (a==128u){std::memcpy(out,&s,4);continue;}
++                if (a<128u)
++                {
++                    uint32_t d;
++                    std::memcpy(&d,out,4);
++                    constexpr uint32_t rb=0x00ff00ffu, g=0x0000ff00u;
++                    const uint32_t color=((((s&rb)*a+(d&rb)*(128u-a))>>7)&rb) |
++                                         ((((s&g)*a+(d&g)*(128u-a))>>7)&g) | (a<<24);
++                    std::memcpy(out,&color,4);
++                }
++                else
++                {
++                    for (int c=0;c<3;++c)
++                        out[c]=clampU8((((int((s>>(8*c))&255u)-out[c])*int(a))>>7)+out[c]);
++                    out[3]=uint8_t(a);
++                }
++            }
++        }
++
++        bool begin(Capture &capture, uint8_t *vram, GSMem::TexturePageCache &cache,
++                   const GSPrimitiveBatch &batch, const Palette &clut)
++        {
++            const auto &s=batch.state;
++            const auto &c=s.context;
++            const auto &t=c.tex0;
++            const uint32_t first=t.tbp0/32u;
++            const uint32_t length=uint32_t(s.textureWidth*s.textureHeight) / (t.psm==GS_PSM_T4 ? 2u : 1u) / pageSize;
++            const uint32_t frame=c.frame.fbp;
++            if (first+length>512u || frame+70u>512u || !(frame+70u<=first || first+length<=frame) ||
++                busy.test_and_set(std::memory_order_acquire)) return false;
++            capture.lock=this;
++            if (!pool) pool.reset(new(std::nothrow) Pool);
++            if (!pool) return false;
++            Key key{uint32_t(s.prim.type),uint32_t(s.prim.iip),uint32_t(s.textureWidth),uint32_t(s.textureHeight),
++                    t.tbp0,t.psm,t.csa,t.csm,c.scissor.x0,c.scissor.x1,c.scissor.y0,c.scissor.y1,
++                    c.xyoffset.ofx,c.xyoffset.ofy,{}};
++            for (unsigned i=0;i<(s.prim.type==GS_PRIM_SPRITE ? 2u : 3u);++i)
++            {
++                const auto &v=batch.vertices[i];
++                key.v[i]={v.x,v.y,v.u,v.v,pack32(v.r,v.g,v.b,v.a)};
++            }
++            auto &p=*pool;
++            uint32_t index=0;
++            while (index<p.size && !(p.entries[index].key==key)) ++index;
++            const bool exists=index<p.size;
++            // Only cacheable sources are page-aligned, contiguous and disjoint
++            // from all 70 destination pages. Stale copies of aliased textures
++            // cannot be reused. Compare exact bytes, never a partial checksum.
++            uint64_t lastChange=0;
++            // A matching primitive samples the exact same addresses. Validate
++            // its saved page span only. First-time draws check the full image.
++            const auto &prior=p.entries[index<entryCount?index:0u];
++            const bool subset=exists && prior.valid && prior.minPage>=first &&
++                              prior.maxPage<first+length && prior.maxPage>=prior.minPage;
++            const uint32_t beginPage=subset?prior.minPage:first;
++            const uint32_t endPage=subset?prior.maxPage+1u:first+length;
++            for (uint32_t i=beginPage;i<endPage;++i)
++            {
++                const uint32_t slot=i%slots;
++                auto &old=p.pages[slot];
++                const auto *src=vram+i*pageSize;
++                if (!old.epoch || old.source!=i || !samePage(p.shadow[slot],src))
++                {
++                    std::memcpy(p.shadow[slot],src,pageSize);
++                    old={++p.stamp,i};
++                }
++                lastChange=std::max(lastChange,old.epoch);
++            }
++            if (exists)
++            {
++                const auto &e=p.entries[index];
++                if (e.valid && e.epoch>=lastChange && std::memcmp(&clut,&e.clut,sizeof(clut))==0)
++                {
++                    if (!currentSource(cache,vram,e.first))
++                        return false;
++                    replay(p.pixels+e.offset,e.count,vram+frame*pageSize);
++                    // Replaying can leave a different, previously stale
++                    // final page resident. A real miss would reload it.
++                    if(e.last!=e.first) cache.Invalidate();
++                    (void)cache.Resolve(vram,e.last);
++                    return true;
++                }
++            }
++            if (index==entryCount || p.used>pixelCapacity-4096u)
++                p.size=p.used=index=0;
++            p.size=std::max(p.size,index+1u);
++            auto &e=p.entries[index];
++            e={key,clut,p.stamp,none,none,p.used,0,none,0u,false};
++            capture.record=&e;
++            capture.tbp=first;
++            capture.stride=t.tbw/2u;
++            capture.uMask=uint32_t(s.textureWidth-1);
++            capture.vMask=uint32_t(s.textureHeight-1);
++            capture.four=t.psm==GS_PSM_T4;
++            capture.pixels=p.pixels+p.used;
++            capture.available=pixelCapacity-p.used;
++            return false;
++        }
++    };
++    IndexedPrimitiveCache indexedPrimitives;
++
++    // For indexed STQ triangles with disjoint, contiguous source pages,
++    // the single GS sampler page can be stale only until the first miss.
++    // Preserve its bytes for all taps up to that miss, including taps on
++    // pixels rejected by depth. Later pages read stable VRAM directly.
++    template<bool Four>
++    struct TriangleSampler
++    {
++        const uint8_t *vram;
++        GSMem::TexturePageCache &cache;
++        const uint16_t *palette;
++        const uint32_t base, stride, uMask, vMask;
++        static constexpr unsigned pageBytes=GSMem::GS_PAGE_SIZE;
++        uint32_t initialPage, finalPage=UINT32_MAX;
++        const uint8_t *initial=cache.Resident(initialPage);
++        static constexpr uint32_t pixelShift=Four?1u:0u;
++        static constexpr uint32_t pageIndex(uint32_t p)
++        {
++            return (p>>pixelShift)&~(pageBytes-1u);
++        }
++        inline uint32_t address(uint32_t u,uint32_t v) const
++        {
++            const uint32_t offset=((v>>(Four?7u:6u))*stride+(u>>7u))<<(Four?14u:13u);
++            if constexpr (Four)
++                return base+offset+GSPSMT4::blockTable4[(v>>4u)&7u][(u>>5u)&3u]*512u+
++                    GSPSMT4::columnTable4[v&15u][u&31u];
++            else
++                return base+offset+GSPSMT8::blockTable8[(v>>4u)&3u][(u>>4u)&7u]*256u+
++                    GSPSMT8::columnTable8[v&15u][u&15u];
++        }
++        inline uint32_t at(uint32_t p)
++        {
++            // A TBP can start at any 256-byte block inside a page. Derive
++            // the resident page from each physical tap, not from (u,v).
++            const uint32_t addr=p>>pixelShift;
++            uint32_t idx;
++            if (initial && pageIndex(p)==initialPage)
++                idx=initial[addr&(pageBytes-1u)];
++            else
++            {
++                initial=nullptr;
++                idx=vram[addr];
++            }
++            if constexpr (Four) idx=(idx>>((p&1u)*4u))&15u;
++            return uint32_t(palette[idx])|(uint32_t(palette[idx+256u])<<16);
++        }
++
++        static inline uint32_t mix(uint32_t a,uint32_t b,uint32_t c,uint32_t d,float u,float v)
++        {
++#if defined(__ARM_NEON)
++            // All four channels use the same two interpolation weights.
++            // ARMv7 VMLA rounds multiply and add separately. Keep the
++            // half comparison separate too (adding 0.5 can round up early).
++            const uint16x8_t ab=vmovl_u8(vreinterpret_u8_u32(vset_lane_u32(b,vdup_n_u32(a),1)));
++            const uint16x8_t cd=vmovl_u8(vreinterpret_u8_u32(vset_lane_u32(d,vdup_n_u32(c),1)));
++            const float32x4_t pa=vcvtq_f32_u32(vmovl_u16(vget_low_u16(ab)));
++            const float32x4_t pb=vcvtq_f32_u32(vmovl_u16(vget_high_u16(ab)));
++            const float32x4_t pc=vcvtq_f32_u32(vmovl_u16(vget_low_u16(cd)));
++            const float32x4_t pd=vcvtq_f32_u32(vmovl_u16(vget_high_u16(cd)));
++            const float32x4_t top=vmlaq_n_f32(pa,vsubq_f32(pb,pa),u);
++            const float32x4_t bot=vmlaq_n_f32(pc,vsubq_f32(pd,pc),u);
++            const float32x4_t val=vmlaq_n_f32(top,vsubq_f32(bot,top),v);
++            const uint32x4_t i=vcvtq_u32_f32(val);
++            const float32x4_t frac=vsubq_f32(val,vcvtq_f32_u32(i));
++            const uint16x4_t res=vmovn_u32(vsubq_u32(i,vcgeq_f32(frac,vdupq_n_f32(0.5f))));
++            return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(res,res))),0);
++#else
++            // All bilinear results lie in [0,255]. Explicit half-up rounding
++            // avoids four libm calls and handles values just below 0.5.
++            uint32_t result=0;
++            for (unsigned shift=0;shift<32;shift+=8)
++            {
++                const float p=float((a>>shift)&255u), q=float((b>>shift)&255u);
++                const float r=float((c>>shift)&255u), s=float((d>>shift)&255u);
++                const float top=p+(q-p)*u, bottom=r+(s-r)*u;
++                const float val=top+(bottom-top)*v;
++                const uint32_t integer=static_cast<uint32_t>(val);
++                result|=(integer+uint32_t(val-float(integer)>=0.5f))<<shift;
++            }
++            return result;
++#endif
++        }
++
++        inline uint32_t readFixed(uint16_t x,uint16_t y)
++        {
++            // In 12.4 UV coordinates the four weights have a common
++            // denominator of 256. The largest lane is 255*256+128.
++            // This reproduces both floating-point lerps and half-up rounding.
++            const uint32_t sx=uint32_t(x)-8u, sy=uint32_t(y)-8u;
++            const uint32_t u=(sx>>4u)&uMask, v=(sy>>4u)&vMask;
++            const uint32_t u1=(u+1u)&uMask,v1=(v+1u)&vMask;
++            const uint32_t fx=sx&15u,fy=sy&15u;
++            const uint32_t p00=address(u,v), p11=address(u1,v1);
++            finalPage=pageIndex(p11);
++            const uint32_t a=at(p00);
++            // A zero-weight tap can still evict stale data. Only skip
++            // it when every remaining read is known to use current VRAM.
++            if (!initial && !(fx|fy)) return a;
++            const uint32_t b=at(address(u1,v));
++            const uint32_t c=at(address(u,v1));
++            const uint32_t d=at(p11);
++            if (!fx && fy==8u) return (a|c)-(((a^c)&0xfefefefeu)>>1u);
++            const auto lanes=[&](uint32_t shift){
++                constexpr uint32_t mask=0xff00ffu;
++                const uint32_t top = ((a>>shift)&mask)*(16u-fx)+((b>>shift)&mask)*fx;
++                const uint32_t bot = ((c>>shift)&mask)*(16u-fx)+((d>>shift)&mask)*fx;
++                return ((top*(16u-fy)+bot*fy+0x800080u)>>8u)&mask;
++            };
++            return lanes(0u)|(lanes(8u)<<8u);
++        }
++
++        inline uint32_t read(float texU,float texV,bool visible)
++        {
++            const float su=texU-0.5f, sv=texV-0.5f;
++            const int i=floorCoord(su), j=floorCoord(sv);
++            const uint32_t u=uint32_t(i)&uMask, v=uint32_t(j)&vMask;
++            const uint32_t u1=(u+1u)&uMask, v1=(v+1u)&vMask;
++            const uint32_t p11=address(u1,v1);
++            finalPage=pageIndex(p11);
++            if (!visible && !initial) return 0;
++            const uint32_t p00=address(u,v), p01=address(u1,v), p10=address(u,v1);
++            if (!visible)
++            {
++                if (finalPage!=initialPage || pageIndex(p00)!=initialPage ||
++                    pageIndex(p01)!=initialPage || pageIndex(p10)!=initialPage)
++                    initial=nullptr;
++                return 0;
++            }
++            const uint32_t a=at(p00);
++            const uint32_t b=at(p01);
++            const uint32_t c=at(p10);
++            const uint32_t d=at(p11);
++            return mix(a,b,c,d,su-float(i),sv-float(j));
++        }
++
++        inline void finish()
++        {
++            if (finalPage==UINT32_MAX || initial) return;
++            if (finalPage==initialPage) cache.Invalidate();
++            (void)cache.Resolve(vram,finalPage);
++        }
++    };
++
++    // Transparent, linearly filtered menu primitives may change geometry
++    // every tick. Use a per-draw sampler even on a primitive-cache miss.
++    // Read the real destination for every blend. The depth buffer is masked
++    // and the specified depth test always passes.
++    struct FixedIndexedDraw
++    {
++        std::optional<TriangleSampler<true>> t4;
++        std::optional<TriangleSampler<false>> t8;
++        uint8_t *frame=nullptr;
++        bool additive=false;
++        FixedIndexedDraw(uint8_t *memory,uint32_t bytes,GSMem::TexturePageCache &cache,
++                         const uint16_t *clut,const GSDrawState &s)
++        {
++            if constexpr (std::endian::native!=std::endian::little) return;
++            const auto &c=s.context;
++            const auto &t=c.tex0;
++            if(!s.prim.fst || !s.prim.tme || !s.prim.abe || s.prim.fge || s.pabe ||
++               !s.linearFilter || bytes<GSMem::MEMORY_SIZE || !memory ||
++               (t.psm!=GS_PSM_T4 && t.psm!=GS_PSM_T8) ||
++               t.tfx || !t.tcc || t.cpsm!=GS_PSM_CT32 || t.csm || t.csa ||
++               (c.clamp&15u) || (c.fba&1u) || c.frame.psm!=GS_PSM_CT32 ||
++               c.frame.fbw!=10u || c.frame.fbp>442u || c.frame.fbmsk || !c.zbuf.zmask ||
++               c.test!=0x3000du || ((c.alpha&255u)!=0x44u && (c.alpha&255u)!=0x48u) ||
++               c.scissor.x1>=640u || c.scissor.y1>=224u ||
++               c.scissor.x0>c.scissor.x1 || c.scissor.y0>c.scissor.y1 ||
++               s.textureWidth<128 || s.textureWidth>1024 || s.textureHeight<16 || s.textureHeight>1024 ||
++               (s.textureWidth&(s.textureWidth-1)) || (s.textureHeight&(s.textureHeight-1)) ||
++               t.tbw*64!=s.textureWidth) return;
++            const unsigned row=t.psm==GS_PSM_T4?128u:64u;
++            const unsigned pages=(s.textureWidth>>7u)*((s.textureHeight+row-1u)/row);
++            const unsigned end=t.tbp0+32u*pages, dst=c.frame.fbp*32u;
++            if (end>512u*32u || !(t.tbp0>=dst+70u*32u || end<=dst)) return;
++            frame=memory+c.frame.fbp*GSMem::GS_PAGE_SIZE;
++            additive=(c.alpha&255u)==0x48u;
++            const auto w=uint32_t(s.textureWidth-1),h=uint32_t(s.textureHeight-1);
++            if (t.psm==GS_PSM_T4)
++                t4.emplace(TriangleSampler<true>{memory,cache,clut,t.tbp0*512u,t.tbw/2u,w,h});
++            else
++                t8.emplace(TriangleSampler<false>{memory,cache,clut,t.tbp0*256u,t.tbw/2u,w,h});
++        }
++        ~FixedIndexedDraw() {
++            if(t4) t4->finish();
++            else if(t8) t8->finish();
++        }
++        inline uint32_t read(uint16_t u,uint16_t v) {
++            return t4 ? t4->readFixed(u,v) : t8->readFixed(u,v);
++        }
++        inline void blend(int x,int y,uint8_t r,uint8_t g,uint8_t b,uint8_t a)
++        {
++            if(!a) return;
++            auto *dst=frame+GSPSMCT32::addrPSMCT32(0,10u,x,y);
++            if(a==128u && !additive) {
++                const uint32_t rgba=pack32(r,g,b,a);
++                std::memcpy(dst,&rgba,4u); return;
++            }
++            const auto channel=[&](int v,int old){
++                return clampU8((((v-(additive?0:old))*int(a))>>7)+old);
++            };
++            dst[0]=channel(r,dst[0]); dst[1]=channel(g,dst[1]);
++            dst[2]=channel(b,dst[2]); dst[3]=a;
++        }
++    };
++
++    bool commonDepthTexture(const GSDrawState &s)
++    {
++        if constexpr (std::endian::native!=std::endian::little) return false;
++        const auto &p=s.prim;
++        if (!p.tme || p.fst || p.abe || !p.iip) return false;
++        const auto &c=s.context;
++        const auto &t=c.tex0;
++        if (c.test!=0x5000du || c.frame.psm!=GS_PSM_CT32 || c.frame.fbw!=10u ||
++            (c.frame.fbp!=0u && c.frame.fbp!=70u) || c.frame.fbmsk || (c.fba&1u) ||
++            c.zbuf.psm!=GS_PSM_Z24 || c.zbuf.zmask || c.zbuf.zbp!=140u ||
++            c.scissor.x1>=640u || c.scissor.y1>=224u || c.scissor.x0>c.scissor.x1 ||
++            c.scissor.y0>c.scissor.y1 || !s.linearFilter || (c.clamp&15u) ||
++            t.tfx || !t.tcc || t.cpsm!=GS_PSM_CT32 || t.csa || t.csm ||
++            (t.psm!=GS_PSM_T8 && t.psm!=GS_PSM_T4) ||
++            s.textureWidth<128 || s.textureHeight<16 || s.textureWidth>1024 || s.textureHeight>1024 ||
++            t.tbw*64!=s.textureWidth || (s.textureWidth&(s.textureWidth-1)) ||
++            (s.textureHeight&(s.textureHeight-1))) return false;
++        const unsigned row=t.psm==GS_PSM_T4 ? 128u : 64u;
++        const unsigned pages=(s.textureWidth>>7u)*((s.textureHeight+row-1u)/row);
++        return t.tbp0>=210u*32u && t.tbp0+pages*32u<=512u*32u;
++    }
++
++    template<bool Four>
++    void drawDepthTexture(uint8_t *vram, GSMem::TexturePageCache &cache, const uint16_t *palette,
++                          const GSPrimitiveBatch &batch, int minX,int maxX,int minY,int maxY,
++                          float fx0,float fx1,float fx2,float fy0,float fy1,float fy2,
++                          float winding,float invAbsDenom)
++    {
++        const auto &s=batch.state;
++        const auto &c=s.context;
++        const auto &tex=c.tex0;
++        TriangleSampler<Four> texture{vram,cache,palette,tex.tbp0*(Four?512u:256u),tex.tbw/2u,
++            uint32_t(s.textureWidth-1),uint32_t(s.textureHeight-1)};
++        const auto &v0=batch.vertices[0], &v1=batch.vertices[1], &v2=batch.vertices[2];
++        auto *frame=vram+c.frame.fbp*8192u;
++        auto *depth=vram+c.zbuf.zbp*8192u;
++        constexpr float kEdgeEpsilon=1.0e-4f;
++        for(int y=minY;y<=maxY;++y)
++        {
++            const float py=float(y)+0.5f;
++            for(int x=minX;x<=maxX;++x)
++            {
++                const float px=float(x)+0.5f;
++                const float w0=(((fy1-fy2)*(px-fx2)+(fx2-fx1)*(py-fy2))*winding)*invAbsDenom;
++                const float w1=(((fy2-fy0)*(px-fx2)+(fx0-fx2)*(py-fy2))*winding)*invAbsDenom;
++                const float w2=1.0f-w0-w1;
++                if(w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon) continue;
++                const double fz=v0.z*w0+v1.z*w1+v2.z*w2;
++                const uint32_t z=static_cast<uint32_t>(fz+0.5);
++                const uint32_t fb=GSPSMCT32::addrPSMCT32(0u,10u,x,y);
++                // Z24 uses the same column order and XORs the block ID with 24.
++                uint8_t *zb=depth+(fb^0x1800u);
++                uint32_t prev;
++                std::memcpy(&prev,zb,4u);
++                const bool visible=z>=(prev&0xffffffu);
++                const float is=v0.s*w0+v1.s*w1+v2.s*w2;
++                const float it=v0.t*w0+v1.t*w1+v2.t*w2;
++                const float iq=v0.q*w0+v1.q*w1+v2.q*w2;
++                const float inv=1.0f/fabsQ(iq);
++                const uint32_t rgba=texture.read(is*inv*float(s.textureWidth),it*inv*float(s.textureHeight),visible);
++                if (!visible) continue;
++                const auto shade=[&](uint8_t x0,uint8_t x1,uint8_t x2) {
++                    return clampU8(int(x0*w0+x1*w1+x2*w2));
++                };
++                const auto mod=[&](uint8_t t,uint8_t a) {return clampU8((int(t)*a)>>7);};
++                const uint8_t a=mod(rgba>>24,shade(v0.a,v1.a,v2.a));
++                if (!a) continue;
++                uint8_t r=mod(rgba,shade(v0.r,v1.r,v2.r));
++                uint8_t g=mod(rgba>>8,shade(v0.g,v1.g,v2.g));
++                uint8_t b=mod(rgba>>16,shade(v0.b,v1.b,v2.b));
++                if (s.prim.fge)
++                {
++                    const unsigned f=shade(v0.fog,v1.fog,v2.fog);
++                    const auto fog=[&](uint8_t in,uint8_t fogColor) {
++                        return uint8_t(((f*in)>>8u)+(((255u-f)*fogColor)>>8u));
++                    };
++                    r=fog(r,s.fogR); g=fog(g,s.fogG); b=fog(b,s.fogB);
++                }
++                const uint32_t pixel=pack32(r,g,b,a);
++                const uint32_t znew=(prev&0xff000000u)|(z&0xffffffu);
++                std::memcpy(frame+fb,&pixel,4u);
++                std::memcpy(zb,&znew,4u);
++            }
++        }
++        texture.finish();
++    }
++
++    template<bool Four>
++    void drawDepthCoarse(uint8_t *vram, GSMem::TexturePageCache &cache, const uint16_t *palette,
++                          const GSPrimitiveBatch &batch, int minX,int maxX,int minY,int maxY,
++                          float fx0,float fx1,float fx2,float fy0,float fy1,float fy2,
++                          float winding,float invAbsDenom)
++    {
++        const auto &s=batch.state;
++        const auto &c=s.context;
++        const auto &tex=c.tex0;
++        TriangleSampler<Four> texture{vram,cache,palette,tex.tbp0*(Four?512u:256u),tex.tbw/2u,
++            uint32_t(s.textureWidth-1),uint32_t(s.textureHeight-1)};
++        const auto &v0=batch.vertices[0], &v1=batch.vertices[1], &v2=batch.vertices[2];
++        auto *frame=vram+c.frame.fbp*8192u;
++        auto *depth=vram+c.zbuf.zbp*8192u;
++        constexpr float kEdgeEpsilon=1.0e-4f;
++        // The source CT32 layout stores aligned 2x2 quads in 16 bytes.
++        // Sample their centers once, then scatter a complete color quad.
++        // Test depth against the first lane and keep all four Z24 high bytes.
++        minX &= ~1; minY &= ~1;
++        for(int y=minY;y<=maxY;y+=2)
++        {
++            const float py=float(y)+1.f;
++            for(int x=minX;x<=maxX;x+=2)
++            {
++                const float px=float(x)+1.f;
++                const float w0=(((fy1-fy2)*(px-fx2)+(fx2-fx1)*(py-fy2))*winding)*invAbsDenom;
++                const float w1=(((fy2-fy0)*(px-fx2)+(fx0-fx2)*(py-fy2))*winding)*invAbsDenom;
++                const float w2=1.0f-w0-w1;
++                if(w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon) continue;
++                const float fz=v0.z*w0+v1.z*w1+v2.z*w2;
++                const uint32_t z=fz>0.f ? uint32_t(std::min(fz+0.5f,16777215.f)) : 0u;
++                const uint32_t fb=GSPSMCT32::addrPSMCT32(0u,10u,x,y);
++                // Z24 uses the same column order and XORs the block ID with 24.
++                uint8_t *zb=depth+(fb^0x1800u);
++                uint32_t prev;
++                std::memcpy(&prev,zb,4u);
++                if (z<(prev&0xffffffu)) continue;
++                const float is=v0.s*w0+v1.s*w1+v2.s*w2;
++                const float it=v0.t*w0+v1.t*w1+v2.t*w2;
++                const float iq=v0.q*w0+v1.q*w1+v2.q*w2;
++                const float inv=1.0f/fabsQ(iq);
++                const auto coord=[](float f,uint32_t mask) {
++                    // Unrepresentable input cannot be cast to an integer.
++                    if (!(f>=-2147483648.f && f<2147483648.f)) return 0u;
++                    const int whole=int(f);
++                    return uint32_t(whole-int(f<float(whole)))&mask;
++                };
++                const uint32_t ix=coord(is*inv*float(s.textureWidth),texture.uMask);
++                const uint32_t iy=coord(it*inv*float(s.textureHeight),texture.vMask);
++                const uint32_t rgba=texture.at(texture.address(ix,iy));
++                if (!(rgba>>24)) continue;
++                const auto shade=[&](uint8_t x0,uint8_t x1,uint8_t x2) {
++                    return clampU8(int(x0*w0+x1*w1+x2*w2));
++                };
++                const auto mod=[&](uint8_t t,uint8_t a) {return clampU8((int(t)*a)>>7);};
++                const uint8_t a=mod(rgba>>24,shade(v0.a,v1.a,v2.a));
++                if (!a) continue;
++                uint8_t r=mod(rgba,shade(v0.r,v1.r,v2.r));
++                uint8_t g=mod(rgba>>8,shade(v0.g,v1.g,v2.g));
++                uint8_t b=mod(rgba>>16,shade(v0.b,v1.b,v2.b));
++                if (s.prim.fge)
++                {
++                    const unsigned f=shade(v0.fog,v1.fog,v2.fog);
++                    const auto fog=[&](uint8_t in,uint8_t fogColor) {
++                        return uint8_t(((f*in)>>8u)+(((255u-f)*fogColor)>>8u));
++                    };
++                    r=fog(r,s.fogR); g=fog(g,s.fogG); b=fog(b,s.fogB);
++                }
++                const uint32_t pixel=pack32(r,g,b,a);
++#if defined(__ARM_NEON)
++                vst1q_u8(frame+fb,vreinterpretq_u8_u32(vdupq_n_u32(pixel)));
++                const auto mask=vdupq_n_u32(0xff000000u);
++                const auto old=vreinterpretq_u32_u8(vld1q_u8(zb));
++                vst1q_u8(zb,vreinterpretq_u8_u32(vbslq_u32(mask,old,vdupq_n_u32(z))));
++#else
++                for (uint32_t k=0;k<16;k+=4) {
++                    std::memcpy(frame+fb+k,&pixel,4);
++                    std::memcpy(zb+k,&z,3);
++                }
++#endif
++            }
++        }
++        // No additional texture-page fills for nearest taps.
++    }
++
++    // Downsample a CT32 region in physical 8x8 tiles. In each 16-byte
++    // vector the low pair lies directly above the high pair. Two such
++    // vectors produce one packed pair of destination rows, including alpha.
++    bool blitTiled32(uint8_t *vram, GSMem::TexturePageCache &cache,
++                     const GSPrimitiveBatch &batch, const HalfHeightArea &area)
++    {
++        const auto &ctx = batch.state.context;
++        const auto &tex = ctx.tex0;
++        const auto &v = batch.vertices[1];
++        if (std::endian::native != std::endian::little ||
++            ((area.x | area.y | area.u | area.v | area.width | area.height) & 7u) ||
++            !area.width || !area.height || area.width*area.height < 8192u ||
++            area.width+area.u > tex.tbw*64u)
++            return false;
++        const uint32_t origin = GSPSMCT32::addrPSMCT32(tex.tbp0,tex.tbw,area.u,area.v)
++                                & ~(GSMem::GS_PAGE_SIZE-1u);
++        // Only the initially resident page could differ from VRAM.
++        if (!currentSource(cache,vram,origin))
++            return false;
++        const uint32_t fb = framePageBaseToBlock(ctx.frame.fbp);
++        using Bytes = uint8_t __attribute__((vector_size(16)));
++        using Words = uint32_t __attribute__((vector_size(16)));
++        using Pair = uint64_t __attribute__((vector_size(16)));
++        for (uint32_t y=0; y<area.height; y+=8u)
++        for (uint32_t x=0; x<area.width; x+=8u) {
++            uint8_t *dst = vram + GSPSMCT32::addrPSMCT32(fb,ctx.frame.fbw,area.x+x,area.y+y);
++            for (uint32_t half=0; half<2; ++half) {
++                const uint8_t *src = vram + GSPSMCT32::addrPSMCT32(tex.tbp0,tex.tbw,
++                                                  area.u+x,area.v+2u*y+half*8u);
++                for(uint32_t slot=0; slot<128u; slot+=16u) {
++                    Pair a,b;
++                    const uint32_t pos = slot + (slot & 64u);
++                    std::memcpy(&a,src+pos,16);
++                    std::memcpy(&b,src+pos+64u,16);
++                    const Bytes top = (Bytes)__builtin_shufflevector(a,b,0,2);
++                    const Bytes bottom = (Bytes)__builtin_shufflevector(a,b,1,3);
++#if defined(__ARM_NEON)
++                    const Bytes avg = vrhaddq_u8(top,bottom);
++#else
++                    const Bytes avg = (top | bottom) - ((top ^ bottom) >> 1u);
++#endif
++                    const Words w = (Words)avg;
++                    const Pair alpha = (Pair)(w & 0xff000000u);
++                    uint8_t *d = dst + half*128u + slot;
++                    if ((alpha[0] ^ 0x8000000080000000ull) | (alpha[1] ^ 0x8000000080000000ull)) {
++                        for(unsigned k=0;k<4;++k) writeSpriteColor(d+k*4u,w[k],v,true,false);
++                    } else std::memcpy(d, &w, sizeof(w));
++                }
++            }
++        }
++        const uint32_t lastU = (area.u+area.width) & (batch.state.textureWidth-1u);
++        const uint32_t lastV = area.v + area.height*2u - 1u;
++        cache.Invalidate();
++        (void)cache.Resolve(vram,GSPSMCT32::addrPSMCT32(tex.tbp0,tex.tbw,lastU,lastV));
++        return true;
++    }
++
+     template<bool Indexed>
+     void blitHalfHeight(uint8_t *vram, GSMem::TexturePageCache &cache, const GSPrimitiveBatch &batch,
+                         const HalfHeightArea &area, const uint32_t *palette)
+@@ -758,7 +1928,12 @@
+         const uint32_t frame = framePageBaseToBlock(ctx.frame.fbp);
+         const bool additive = (ctx.alpha & 0xffu) == 0x48u;
+         const bool neutral = !additive && v.r == 128u && v.g == 128u && v.b == 128u && v.a == 128u;
++        if constexpr (!Indexed) {
++            if (neutral && blitTiled32(vram,cache,batch,area)) return;
++        }
+         const uint32_t wrap = batch.state.textureWidth - 1u;
++        const bool extra = Indexed && ((v.v >> 4) - (batch.vertices[0].v >> 4) ==
++                                        static_cast<int>(area.height * 2u + 1u));
+         bool firstPage = true;
+         auto address = [&](uint32_t x, uint32_t y) {
+             if constexpr (Indexed)
+@@ -768,7 +1943,17 @@
+         };
+         for (uint32_t rowIndex = 0; rowIndex < area.height; ++rowIndex)
+         {
+-            const uint32_t sy = area.v + rowIndex * 2u;
++            uint32_t sy = area.v + rowIndex * 2u, weight = 8u;
++            if (extra)
++            {
++                // Keep the scalar UV rounding on each row. A unit horizontal
++                // scale yields zero horizontal weight even when clipped.
++                const float ty = (static_cast<float>(rowIndex) + 0.5f) / float(area.height);
++                const float texVf = float(area.v) + float(area.height * 2u + 1u) * ty;
++                const uint32_t q = static_cast<uint32_t>(texVf * 16.0f + 0.5f) - 8u;
++                sy = q >> 4u;
++                weight = q & 15u;
++            }
+             const uint32_t y = area.y + rowIndex;
+             for (uint32_t offset = 0; offset < area.width;)
+             {
+@@ -778,8 +1963,11 @@
+                 const uint32_t block = address(sx, sy) & ~255u;
+                 const uint32_t below = (sy & 7u) == 7u ? (address(sx, sy + 1u) & ~255u) : block;
+                 const bool splitPage = ((block ^ below) & ~(GSMem::GS_PAGE_SIZE - 1u)) != 0u;
+-                const auto *source = cache.Resolve(vram, block);
+-                const auto *lower = splitPage ? vram + below : cache.Resolve(vram, below);
++                // After a miss has evicted the initial page there is no stale
++                // texture data left. The validated source and target do not
++                // overlap, so subsequent page switches need no 8 KiB copies.
++                const auto *source = firstPage ? cache.Resolve(vram, block) : vram + block;
++                const auto *lower = (!firstPage || splitPage) ? vram + below : cache.Resolve(vram, below);
+                 auto *dest = vram + (GSPSMCT32::addrPSMCT32(frame, ctx.frame.fbw, x, y) & ~255u);
+                 auto fetch = [&](const uint8_t *data, uint32_t u, uint32_t row) -> uint32_t {
+                     if constexpr (Indexed)
+@@ -791,6 +1979,34 @@
+                         return color;
+                     }
+                 };
++                if constexpr (!Indexed && std::endian::native == std::endian::little)
++                {
++                    if (neutral && !firstPage && count == 8u && (sy & 1u) == 0u)
++                    {
++                        // A CT32 block interleaves two aligned horizontal pixels
++                        // from the upper row with the same pair from below.
++                        const auto *src = source + GSPSMCT32::columnTable32[sy & 7u][0] * 4u;
++                        auto *dst = dest + GSPSMCT32::columnTable32[y & 7u][0] * 4u;
++                        for (uint32_t j = 0; j < 64u; j += 16u)
++                        {
++                            uint64_t upper, bottom;
++                            std::memcpy(&upper, src + j, 8u);
++                            std::memcpy(&bottom, src + j + 8, 8u);
++                            const uint64_t avg = (upper | bottom) -
++                                (((upper ^ bottom) & 0xfefefefefefefefeull) >> 1u);
++                            const uint64_t mask = avg & 0xff000000ff000000ull;
++                            if (mask == 0x8000000080000000ull)
++                                std::memcpy(dst + j, &avg, 8u);
++                            else if (mask)
++                            {
++                                writeSpriteColor(dst + j, uint32_t(avg), v, true, false);
++                                writeSpriteColor(dst + j + 4u, uint32_t(avg >> 32), v, true, false);
++                            }
++                        }
++                        offset += 8u;
++                        continue;
++                    }
++                }
+                 for (uint32_t i = 0; i < count; ++i)
+                 {
+                     // fx = 0, fy = 1/2. Average RGBA independently, rounding
+@@ -799,7 +2015,7 @@
+                     // The first cached page may predate a VRAM write. At
+                     // its boundary the zero-weight upper-right tap evicts
+                     // it before the lower-left sample reloads that page.
+-                    if (splitPage && i == 0)
++                    if (firstPage && splitPage && i == 0)
+                     {
+                         // Odd vertical origins can step across a page. The
+                         // first lower-row tap evicts any stale upper page.
+@@ -812,13 +2028,21 @@
+                         const uint32_t next = address((sx + count) & wrap, sy);
+                         if (((next ^ block) & ~(GSMem::GS_PAGE_SIZE - 1u)) != 0u)
+                         {
+-                            (void)cache.Resolve(vram, next);
+-                            lower = cache.Resolve(vram, below);
++                            lower = vram + below;
+                             firstPage = false;
+                         }
+                     }
+                     const uint32_t bottom = fetch(lower, sx + i, sy + 1u);
+-                    const uint32_t avg = (top | bottom) - (((top ^ bottom) & 0xfefefefeu) >> 1);
++                    uint32_t avg = (top | bottom) - (((top ^ bottom) & 0xfefefefeu) >> 1);
++                    if (extra && weight != 8u)
++                    {
++                        const auto mix = [weight](uint32_t a, uint32_t b) {
++                            constexpr uint32_t mask = 0x00ff00ffu;
++                            return ((((a & mask) * (16u - weight) + (b & mask) * weight +
++                                      0x00080008u) >> 4u) & mask);
++                        };
++                        avg = mix(top, bottom) | (mix(top >> 8u, bottom >> 8u) << 8u);
++                    }
+                     auto *dst = dest + GSPSMCT32::columnTable32[y & 7u][(x + i) & 7u] * 4u;
+                     writeSpriteColor(dst, avg, v, neutral, additive);
+                 }
+@@ -826,7 +2050,11 @@
+             }
+             // The scalar filter also touches u + 1 on the final pixel,
+             // which can select a different cached page for subsequent draws.
+-            (void)cache.Resolve(vram, address((area.u + area.width) & wrap, sy + 1u));
++            if (firstPage || rowIndex + 1u == area.height)
++            {
++                if (!firstPage) cache.Invalidate();
++                (void)cache.Resolve(vram, address((area.u + area.width) & wrap, sy + 1u));
++            }
+         }
+     }
+ 
+@@ -1535,8 +2763,8 @@
+ 
+     const float sampleU = texUf - 0.5f;
+     const float sampleV = texVf - 0.5f;
+-    const int u0 = static_cast<int>(std::floor(sampleU));
+-    const int v0 = static_cast<int>(std::floor(sampleV));
++    const int u0 = floorCoord(sampleU);
++    const int v0 = floorCoord(sampleV);
+     const int u1 = u0 + 1;
+     const int v1 = v0 + 1;
+     const float fx = sampleU - static_cast<float>(u0);
+@@ -1650,13 +2878,21 @@
+                 std::array<uint32_t, 256> palette;
+                 for (uint32_t i = 0; i < palette.size(); ++i)
+                     palette[i] = LookupCLUT(state, static_cast<uint8_t>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
+-                blitHalfHeight<true>(m_vram, m_texturePageCache, batch, area, palette.data());
++                static IndexedLayerCache layers;
++                if (!layers.blit(m_vram, m_texturePageCache, batch, area, palette.data()))
++                    blitHalfHeight<true>(m_vram, m_texturePageCache, batch, area, palette.data());
+             }
+             else
+                 blitHalfHeight<false>(m_vram, m_texturePageCache, batch, area, nullptr);
+             return;
+         }
+ 
++        IndexedPrimitiveCache::Capture history;
++        if (m_vramSize>=GSMem::MEMORY_SIZE &&
++            IndexedPrimitiveCache::possible(batch,(drawX1-drawX0+1u)*(drawY1-drawY0+1u)) &&
++            indexedPrimitives.begin(history,m_vram,m_texturePageCache,batch,m_clut)) return;
++
++        FixedIndexedDraw uv(m_vram,m_vramSize,m_texturePageCache,m_clut.data(),state);
+         float u0f, v0f, u1f, v1f;
+         if (state.prim.fst)
+         {
+@@ -1698,7 +2934,8 @@
+                     const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
+                     const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
+                     const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
+-                    texel = SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);
++                    if (history.record) history.tap(m_texturePageCache,m_vram,sampleU,sampleV);
++                    texel = uv.frame ? uv.read(sampleU,sampleV) : SampleTexture(state, 0.0f, 0.0f, 1.0f, sampleU, sampleV);
+                 }
+                 else
+                 {
+@@ -1711,7 +2948,9 @@
+                 uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
+ 
+                 const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
+-                WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
++                if (history.record) history.sample(x,y,color.r,color.g,color.b,color.a);
++                if (uv.frame) uv.blend(x,y,color.r,color.g,color.b,color.a);
++                else WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
+             }
+         }
+     }
+@@ -1751,16 +2990,35 @@
+     float fx2 = v2.x - static_cast<float>(ofx);
+     float fy2 = v2.y - static_cast<float>(ofy);
+ 
+-    int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
+-    int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
+-    int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
+-    int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
++    int minX = floorCoord(std::min({fx0, fx1, fx2}));
++    int maxX = -floorCoord(-std::max({fx0, fx1, fx2}));
++    int minY = floorCoord(std::min({fy0, fy1, fy2}));
++    int maxY = -floorCoord(-std::max({fy0, fy1, fy2}));
++
++    // Clamping both ends of a completely off-screen triangle can turn
++    // a very long strip into hundreds of rejects on the boundary row.
++    // Reject only a gap wider than the projected extent plus two pixels,
++    // and leave near-degenerate or edge-adjacent cases to the exact loop.
++    if (maxY<int(ctx.scissor.y0) || minY>int(ctx.scissor.y1) ||
++        maxX<int(ctx.scissor.x0) || minX>int(ctx.scissor.x1))
++    {
++        const auto far=[](int lo,int hi,int start,int end) {
++            return std::max(start-hi,lo-end) > hi-lo+2;
++        };
++        if ((far(minY,maxY,ctx.scissor.y0,ctx.scissor.y1) ||
++             far(minX,maxX,ctx.scissor.x0,ctx.scissor.x1)) &&
++            std::fabs((fy1-fy2)*(fx0-fx2)+(fx2-fx1)*(fy0-fy2))>=64.0f)
++            return;
++    }
+ 
+     minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
+     maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
+     minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
+     maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
+ 
++    if (drawWhiteFade(m_vram, m_vramSize, batch, fx0, fy0, fx1, fy1, fx2, fy2,
++                      minX, minY, maxX, maxY))
++        return;
+     float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+     if (std::fabs(denom) < 0.001f)
+         return;
+@@ -1768,6 +3026,35 @@
+     const float winding = (denom < 0.0f) ? -1.0f : 1.0f;
+     const float invAbsDenom = 1.0f / std::fabs(denom);
+     constexpr float kEdgeEpsilon = 1.0e-4f;
++    if (m_vramSize>=GSMem::MEMORY_SIZE && commonDepthTexture(state))
++    {
++        // Performance profile. Only the matching opaque depth-tested 3D
++        // surfaces use 320x112 shading. HUD, menus, video, transfers and
++        // odd scissor edges keep the usual GS path.
++        if (((ctx.scissor.x0 | ctx.scissor.y0 | (ctx.scissor.x1+1u) |
++              (ctx.scissor.y1+1u)) & 1u)==0u)
++        {
++            if (ctx.tex0.psm==GS_PSM_T4)
++                drawDepthCoarse<true>(m_vram,m_texturePageCache,m_clut.data(),batch,minX,maxX,minY,maxY,
++                                      fx0,fx1,fx2,fy0,fy1,fy2,winding,invAbsDenom);
++            else
++                drawDepthCoarse<false>(m_vram,m_texturePageCache,m_clut.data(),batch,minX,maxX,minY,maxY,
++                                       fx0,fx1,fx2,fy0,fy1,fy2,winding,invAbsDenom);
++            return;
++        }
++        if (ctx.tex0.psm==GS_PSM_T4)
++            drawDepthTexture<true>(m_vram,m_texturePageCache,m_clut.data(),batch,minX,maxX,minY,maxY,
++                                    fx0,fx1,fx2,fy0,fy1,fy2,winding,invAbsDenom);
++        else
++            drawDepthTexture<false>(m_vram,m_texturePageCache,m_clut.data(),batch,minX,maxX,minY,maxY,
++                                     fx0,fx1,fx2,fy0,fy1,fy2,winding,invAbsDenom);
++        return;
++    }
++    IndexedPrimitiveCache::Capture history;
++    if (m_vramSize>=GSMem::MEMORY_SIZE &&
++        IndexedPrimitiveCache::possible(batch,(maxX-minX+1u)*(maxY-minY+1u)) &&
++        indexedPrimitives.begin(history,m_vram,m_texturePageCache,batch,m_clut)) return;
++    FixedIndexedDraw uv(m_vram,m_vramSize,m_texturePageCache,m_clut.data(),state);
+ 
+     for (int y = minY; y <= maxY; ++y)
+     {
+@@ -1825,7 +3112,8 @@
+                     iv = 0;
+                 }
+ 
+-                uint32_t texel = SampleTexture(state, is, it, iq, iu, iv);
++                if (history.record) history.tap(m_texturePageCache,m_vram,iu,iv);
++                uint32_t texel = uv.frame ? uv.read(iu,iv) : SampleTexture(state, is, it, iq, iu, iv);
+ 
+                 uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
+                 uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
+@@ -1846,7 +3134,9 @@
+             }
+ 
+             const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+-            WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
++            if (history.record) history.sample(x,y,r,g,b,a);
++            if (uv.frame) uv.blend(x,y,r,g,b,a);
++            else WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+         }
+     }
+ }
+@@ -1916,6 +3206,82 @@
+         }
+         ++step;
+     }
++}
++
++namespace {
++inline void putCt32Macroblock(uint8_t *memory, uint32_t dbp, uint32_t dbw,
++                              uint32_t dsax, uint32_t y0, const uint8_t *data)
++{
++    for (uint32_t by = 0; by < 16u; by += 8u)
++        for (uint32_t bx = 0; bx < 16u; bx += 8u)
++        {
++            auto *block = memory + (GSPSMCT32::addrPSMCT32(dbp,dbw,dsax+bx,y0+by) &
++                                     (GSMem::MEMORY_SIZE - 256u));
++            for (uint32_t dy=0; dy<8u; dy+=2u)
++            {
++                const auto *row = data + (by+dy)*64u + bx*4u;
++                for (uint32_t i=0; i<4u; ++i)
++                {
++                    auto *pair = block + dy*32u + i*16u;
++                    std::memcpy(pair, row + i*8u, 8u);
++                    std::memcpy(pair+8u, row + 64u + i*8u, 8u);
++                }
++            }
++        }
++}
++}
++
++// Recognize complete packed A+D TRXPOS / TRXDIR / IMAGE groups. Leave the
++// first malformed or truncated group to the ordinary stateful GIF decoder.
++// No GS or texture cache effects may be elided, even for repeated positions.
++uint32_t GSCpuBackend::UploadMacroblockRun(const uint8_t *data, uint32_t sizeBytes,
++                                           GSTransferCommand &command)
++{
++    constexpr uint32_t group = 64u + 16u * 16u * 4u;
++    if constexpr (std::endian::native != std::endian::little) return 0u;
++    if (!data || sizeBytes < group || command.trxreg.rrw != 16u ||
++        command.trxreg.rrh != 16u || command.bitbltbuf.dpsm != GS_PSM_CT32 ||
++        command.direction != 0u) return 0u;
++    std::lock_guard<std::mutex> hold(m_mutex);
++    if (!m_vram || m_vramSize < GSMem::MEMORY_SIZE) return 0u;
++    const auto p = reinterpret_cast<uintptr_t>(data);
++    const auto v = reinterpret_cast<uintptr_t>(m_vram);
++    if ((p >= v) ? p-v < m_vramSize : v-p < sizeBytes) return 0u;
++    auto qw = [](const uint8_t *ptr) {
++        uint64_t value;
++        std::memcpy(&value, ptr, sizeof(value));
++        return value;
++    };
++    constexpr uint64_t mask = (3ull<<58u) | (1ull<<46u) | 0x7fffull;
++    constexpr uint64_t offsets = (0x7ffull<<32u) | (0x7ffull<<48u);
++    const uint32_t dbp=command.bitbltbuf.dbp;
++    const uint32_t dbw=std::max<uint32_t>(1u,command.bitbltbuf.dbw);
++    uint32_t read=0, x=0, y=0;
++    while (sizeBytes-read >= group) {
++        const auto *ptr=data+read;
++        if ((qw(ptr) & (mask | (15ull<<60u))) != ((1ull<<60u)|2u) ||
++            (qw(ptr+8) & 15u) != 14u || ptr[24]!=0x51 || ptr[40]!=0x53 ||
++            (qw(ptr+32)&3u) != 0u || (qw(ptr+48)&mask) != ((2ull<<58u)|64u)) break;
++        const uint64_t pos=qw(ptr+16);
++        if (pos & (~offsets | (7ull<<32u) | (7ull<<48u))) break;
++        x=(pos>>32u)&2047u;
++        y=(pos>>48u)&2047u;
++        putCt32Macroblock(m_vram,dbp,dbw,x,y,ptr+64u);
++        read+=group;
++    }
++    if (read) {
++        command.trxpos={};
++        command.trxpos.dsax=static_cast<uint16_t>(x);
++        command.trxpos.dsay=static_cast<uint16_t>(y);
++        m_transfer=command;
++        m_transferState.x=x+15u;
++        m_transferState.y=y+15u;
++        m_transferState.copiedPixels=256u;
++        m_transferState.totalPixels=0u;
++        m_transferState.direction=3u;
++        m_transferState.localToHostPendingBytes=0u;
++    }
++    return read;
+ }
+ 
+ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1966,6 +3332,121 @@
+         m_transferState.x = dsax + (m_transferState.copiedPixels % rrw);
+         m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
+     };
++
++    // CT32 uploads arrive in raster order. Swizzle a whole 8-pixel group
++    // at a time, keeping the generic one-pixel path for aliasing sources.
++    const auto sourceAddr = reinterpret_cast<uintptr_t>(data);
++    const auto targetAddr = reinterpret_cast<uintptr_t>(m_vram);
++    const bool disjoint = sourceAddr >= targetAddr ?
++        sourceAddr - targetAddr >= m_vramSize : targetAddr - sourceAddr >= sizeBytes;
++    if (dpsm == GS_PSM_CT32 && disjoint && m_vramSize >= GSMem::MEMORY_SIZE && sizeBytes >= 32u)
++    {
++        const uint32_t pending = m_transferState.totalPixels - m_transferState.copiedPixels;
++        const uint32_t count = std::min(pending, sizeBytes / 4u);
++        // A decoded macroblock arrives as 16 raster rows. Swizzle the
++        // two interleaved rows together, with one address per 8x8 block.
++        if (rrw == 16u && m_transfer.trxreg.rrh == 16u && count == 256u &&
++            !m_transferState.copiedPixels && !((dsax | m_transfer.trxpos.dsay) & 7u))
++        {
++            const uint32_t y0 = m_transfer.trxpos.dsay;
++            putCt32Macroblock(m_vram,dbp,dbw,dsax,y0,data);
++            m_transferState.x = dsax + 15u;
++            m_transferState.y = y0 + 15u;
++            advancePixel(256u);
++            return;
++        }
++        uint32_t x = m_transferState.x, y = m_transferState.y;
++        const uint32_t xmax = dsax + rrw;
++        uint32_t remaining = count;
++        while (remaining)
++        {
++            const uint32_t line = std::min(xmax - x, remaining);
++            const uint32_t end = x + line;
++            while (x < end)
++            {
++                auto *dst = m_vram + (GSPSMCT32::addrPSMCT32(dbp, dbw, x, y) &
++                                       (GSMem::MEMORY_SIZE - 4u));
++                if (!(x & 7u) && end-x >= 8u)
++                {
++                    for (uint32_t i = 0; i < 4u; ++i)
++                        std::memcpy(dst + i * 16u, data + offset + i * 8u, 8u);
++                    x += 8u;
++                    offset += 32u;
++                }
++                else
++                {
++                    std::memcpy(dst, data + offset, 4u);
++                    ++x;
++                    offset += 4u;
++                }
++            }
++            remaining -= line;
++            if (remaining) { x = dsax; ++y; }
++        }
++        // At completion advancePixel retains the coordinates of the last pixel.
++        m_transferState.x = x - 1u;
++        m_transferState.y = y;
++        advancePixel(count);
++        return;
++    }
++
++    // In PSMT8, the next 16 aligned indices share a single 256-byte
++    // block. Respect packet fragments, odd offsets and wrap at 4 MiB.
++    // A one-unit stride is special in the scalar mapping, so keep it there.
++    if (dpsm == GS_PSM_T8 && disjoint && dbw >= 2u &&
++        m_vramSize >= GSMem::MEMORY_SIZE && sizeBytes >= 16u)
++    {
++        const uint32_t pending = m_transferState.totalPixels - m_transferState.copiedPixels;
++        const uint32_t count = std::min(pending, sizeBytes);
++        const uint32_t xmax = dsax + rrw;
++        auto storeIndices = [&]() {
++            uint32_t x = m_transferState.x, y = m_transferState.y;
++            uint32_t remaining = count;
++            while (remaining)
++            {
++                const uint32_t line = std::min(xmax - x, remaining);
++                const uint32_t end = x + line;
++                const auto &column = GSPSMT8::columnTable8[y & 15u];
++                while (x < end)
++                {
++                    auto *block = m_vram + (GSPSMT8::addrPSMT8(dbp, dbw, x, y) &
++                                             (GSMem::MEMORY_SIZE - 256u));
++                    const uint32_t start = x & 15u;
++                    const uint32_t n = std::min(16u - start, end - x);
++                    if (n == 16u)
++                    {
++                        for (uint32_t k = 0; k < 16u; ++k)
++                            block[column[k]] = data[offset + k];
++                    }
++                    else
++                    {
++                        for (uint32_t k = 0; k < n; ++k)
++                            block[column[start+k]] = data[offset + k];
++                    }
++                    x += n;
++                    offset += n;
++                }
++                remaining -= line;
++                if (remaining) { x = dsax; ++y; }
++            }
++            m_transferState.x = x - 1u;
++            m_transferState.y = y;
++        };
++        const bool complete = !m_transferState.copiedPixels && count == pending &&
++                              !dsax && rrw == dbw * 64u;
++        const uint32_t y = m_transfer.trxpos.dsay;
++        const uint32_t height = m_transfer.trxreg.rrh;
++        static IndexedUploadCache uploads;
++        if (complete && uploads.apply(m_vram, dbp, dbw, y, height, data, count, storeIndices))
++        {
++            m_transferState.x = xmax - 1u;
++            m_transferState.y = y + height - 1u;
++        }
++        else
++            storeIndices();
++        advancePixel(count);
++        return;
++    }
+ 
+     while (offset < sizeBytes && m_transferState.direction == 0u)
+     {
+@@ -2369,6 +3850,30 @@
+         markPresentationPages(pages, request.preferredSource, {}, primary.width, primary.height, false);
+     if (pages.none())
+         return {};
++
++    // The Vita VBlank publisher is synchronous. Convert the common
++    // CT32 frame under the same raster lock as the snapshot. PresentFromLocalMemory
++    // only reads VRAM through the unlocked readers, and returns owned pixels.
++    // No VRAM reference is retained by the display thread.
++    if (primary.width==kHostFrameWidth && primary.height==224u &&
++        primary.frame.psm==GS_PSM_CT32 && primary.frame.fbw==10u)
++    {
++        std::lock_guard<std::mutex> hold(m_mutex);
++        if (!m_vram) return {};
++        if (m_vramSize>=GSMem::MEMORY_SIZE)
++        {
++#if defined(PLATFORM_VITA)
++            const auto started=std::chrono::steady_clock::now();
++#endif
++            auto direct=PresentFromLocalMemory(request);
++#if defined(PLATFORM_VITA)
++            const auto us=std::chrono::duration_cast<std::chrono::microseconds>(
++                std::chrono::steady_clock::now()-started).count();
++            vita_startup::gsConvertUs.fetch_add(uint32_t(us),std::memory_order_relaxed);
++#endif
++            return direct;
++        }
++    }
+ 
+     // Keep a full-size address space for the swizzle, but copy only the pages
+     // that presentation may read. Conversion runs outside the raster lock.
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -695,6 +695,30 @@
+     uint32_t offset = 0;
+     while (offset + 16 <= sizeBytes)
+     {
++        // The setup registers have already been decoded. Only bypass
++        // per-tag processing for ordinary uploads with tracing disabled.
++        if (sizeBytes - offset >= 1088u && m_trxreg.rrw == 16u &&
++            m_trxreg.rrh == 16u && m_bitbltbuf.dpsm == GS_PSM_CT32 &&
++            m_debugHistoryPaused && (loadLE64(data+offset) & 0x7fffull) == 2u) {
++            static const bool trace = std::getenv("PS2X_TRACE_GSXFER") ||
++                                      std::getenv("PS2X_TRACE_SWAP");
++            if (!trace) {
++                if (auto *cpu = dynamic_cast<GSCpuBackend *>(m_backend.get())) {
++                    GSTransferCommand command{};
++                    command.bitbltbuf=m_bitbltbuf;
++                    command.trxreg=m_trxreg;
++                    command.direction=0u;
++                    const auto bytes=cpu->UploadMacroblockRun(data+offset,sizeBytes-offset,command);
++                    if (bytes) {
++                        m_curQ=1.f;
++                        m_trxpos=command.trxpos;
++                        m_trxdir=0u;
++                        offset+=bytes;
++                        continue;
++                    }
++                }
++            }
++        }
+         uint64_t tagLo = loadLE64(data + offset);
+         uint64_t tagHi = loadLE64(data + offset + 8);
+         offset += 16;
+@@ -713,6 +737,62 @@
+         if (pre)
+         {
+             writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
++        }
++
++        // A packed STQ/RGBA/XYZ(F) tag cannot change the draw state.
++        // Decode each strip into one reusable batch under one backend lock.
++        // Preserve ADC-suppressed vertices and incomplete strip carry-in/out.
++        if (flg==GIF_FMT_PACKED && nreg==3u && nloop>=3u && nloop<=(sizeBytes-offset)/48u &&
++            ((tagHi&0xfffu)==0x412u || (tagHi&0xfffu)==0x512u) &&
++            (m_prim.type==GS_PRIM_TRISTRIP || m_prim.type==GS_PRIM_TRIANGLE) &&
++            m_vtxCount>=0 && m_vtxCount<3 && m_debugHistoryPaused)
++        {
++            static const bool traceStrip=std::getenv("PS2X_TRACE_SWAP")!=nullptr;
++            auto *raster=dynamic_cast<GSCpuBackend*>(m_backend.get());
++            if (!traceStrip && raster)
++            {
++                auto batch=buildDrawBatch(0);
++                batch.vertexCount=3u;
++                for (int i=0;i<3;i++) batch.vertices[i]=m_vtxQueue[i];
++                const bool fog=(tagHi&0xfffu)==0x412u;
++                const bool strip=m_prim.type==GS_PRIM_TRISTRIP;
++                raster->WithTriangles([&](auto submit) {
++                    for (uint32_t i=0;i<nloop;++i)
++                    {
++                        const auto *p=data+offset;
++                        offset+=48u;
++                        auto &v=batch.vertices[m_vtxCount];
++                        std::memcpy(&v.s,p,4);
++                        std::memcpy(&v.t,p+4,4);
++                        std::memcpy(&v.q,p+8,4);
++                        if (v.q==0.f) v.q=1.f;
++                        v.r=p[16];v.g=p[20];v.b=p[24];v.a=p[28];
++                        const auto xy=loadLE64(p+32), zf=loadLE64(p+40);
++                        v.x=float(uint16_t(xy))*(1.f/16.f);
++                        v.y=float(uint16_t(xy>>32))*(1.f/16.f);
++                        v.z=float(fog?uint32_t((zf>>4u)&0xffffffu):uint32_t(zf));
++                        v.u=m_curU;v.v=m_curV;
++                        v.fog=fog?uint8_t(zf>>36):m_curFog;
++                        if (i+1u==nloop) {
++                            m_curS=v.s;m_curT=v.t;m_curQ=v.q;
++                            m_curR=v.r;m_curG=v.g;m_curB=v.b;m_curA=v.a;
++                        }
++                        ++m_vtxIndex;
++                        if (++m_vtxCount<3) continue;
++                        if (!(zf&(1ull<<47))) {
++                            if (m_hasPreferredDisplaySource) updatePreferredDisplaySourceForDraw(batch);
++                            submit(batch);
++                        }
++                        if (strip) {
++                            batch.vertices[0]=batch.vertices[1];
++                            batch.vertices[1]=batch.vertices[2];
++                            m_vtxCount=2;
++                        } else m_vtxCount=0;
++                    }
++                });
++                for (int i=0;i<3;i++) m_vtxQueue[i]=batch.vertices[i];
++                continue;
++            }
+         }
+ 
+         uint8_t regs[16];
+@@ -1410,7 +1490,9 @@
+         static const bool traceSwap = std::getenv("PS2X_TRACE_SWAP") != nullptr;
+         if (traceSwap && m_trxdir != 3u)
+             ++g_ps2DrawsPerFbp[0x80000000u | (m_trxdir << 28) | (m_bitbltbuf.dbp << 8) | m_bitbltbuf.dpsm];
+-        if (std::getenv("PS2X_TRACE_GSXFER"))
++        // Like TRACE_SWAP, transfer tracing is a process startup option.
++        static const bool traceTransfer = std::getenv("PS2X_TRACE_GSXFER") != nullptr;
++        if (traceTransfer)
+         {
+             std::fprintf(stderr, "[trace:gsxfer] dir=%u sbp=0x%x sbw=%u spsm=0x%x dbp=0x%x dbw=%u dpsm=0x%x w=%u h=%u ssa=%u,%u dsa=%u,%u\n",
+                          m_trxdir, m_bitbltbuf.sbp, m_bitbltbuf.sbw, m_bitbltbuf.spsm, m_bitbltbuf.dbp, m_bitbltbuf.dbw,
+diff --git a/ps2xRuntime/src/lib/ipu/IPU_MultiISA.cpp b/ps2xRuntime/src/lib/ipu/IPU_MultiISA.cpp
+--- a/ps2xRuntime/src/lib/ipu/IPU_MultiISA.cpp
++++ b/ps2xRuntime/src/lib/ipu/IPU_MultiISA.cpp
+@@ -15,6 +15,9 @@
+ #include "yuv2rgb.h"
+ #include "IPU_MultiISA.h"
+ 
++extern bool ps2xIpuInlineProcess();
++extern u32 ps2xIpuQueueDecoded(const u32 *words, u32 count, bool *drained = nullptr);
++
+ // the IPU is fixed to 16 byte strides (128-bit / QWC resolution):
+ static const uint decoder_stride = 16;
+ 
+@@ -216,133 +219,128 @@
+ 
+ __ri static void IDCT_Block(s16* block)
+ {
+-	for (int i = 0; i < 8; i++)
+-	{
+-		s16* const rblock = block + 8 * i;
+-		if (!(rblock[1] | ((s32*)rblock)[1] | ((s32*)rblock)[2] |
+-				((s32*)rblock)[3]))
+-		{
+-			u32 tmp = (u16)(rblock[0] << 3);
+-			tmp |= tmp << 16;
+-			((s32*)rblock)[0] = tmp;
+-			((s32*)rblock)[1] = tmp;
+-			((s32*)rblock)[2] = tmp;
+-			((s32*)rblock)[3] = tmp;
+-			continue;
+-		}
+-
+-		int a0, a1, a2, a3;
+-		{
+-			const int d0 = (rblock[0] << 11) + 128;
+-			const int d1 = rblock[1];
+-			const int d2 = rblock[2] << 11;
+-			const int d3 = rblock[3];
+-			int t0 = d0 + d2;
+-			int t1 = d0 - d2;
+-			int t2, t3;
+-			BUTTERFLY(t2, t3, W6, W2, d3, d1);
+-			a0 = t0 + t2;
+-			a1 = t1 + t3;
+-			a2 = t1 - t3;
+-			a3 = t0 - t2;
+-		}
+-
+-		int b0, b1, b2, b3;
+-		{
+-			const int d0 = rblock[4];
+-			const int d1 = rblock[5];
+-			const int d2 = rblock[6];
+-			const int d3 = rblock[7];
+-			int t0, t1, t2, t3;
+-			BUTTERFLY(t0, t1, W7, W1, d3, d0);
+-			BUTTERFLY(t2, t3, W3, W5, d1, d2);
+-			b0 = t0 + t2;
+-			b3 = t1 + t3;
+-			t0 -= t2;
+-			t1 -= t3;
+-			b1 = ((t0 + t1) * 181) >> 8;
+-			b2 = ((t0 - t1) * 181) >> 8;
+-		}
+-
+-		rblock[0] = (a0 + b0) >> 8;
+-		rblock[1] = (a1 + b1) >> 8;
+-		rblock[2] = (a2 + b2) >> 8;
+-		rblock[3] = (a3 + b3) >> 8;
+-		rblock[4] = (a3 - b3) >> 8;
+-		rblock[5] = (a2 - b2) >> 8;
+-		rblock[6] = (a1 - b1) >> 8;
+-		rblock[7] = (a0 - b0) >> 8;
+-	}
+-
+-	for (int i = 0; i < 8; i++)
+-	{
+-		s16* const cblock = block + i;
+-
+-		int a0, a1, a2, a3;
+-		{
+-			const int d0 = (cblock[8 * 0] << 11) + 65536;
+-			const int d1 = cblock[8 * 1];
+-			const int d2 = cblock[8 * 2] << 11;
+-			const int d3 = cblock[8 * 3];
+-			const int t0 = d0 + d2;
+-			const int t1 = d0 - d2;
+-			int t2;
+-			int t3;
+-			BUTTERFLY(t2, t3, W6, W2, d3, d1);
+-			a0 = t0 + t2;
+-			a1 = t1 + t3;
+-			a2 = t1 - t3;
+-			a3 = t0 - t2;
+-		}
+-
+-		int b0, b1, b2, b3;
+-		{
+-			const int d0 = cblock[8 * 4];
+-			const int d1 = cblock[8 * 5];
+-			const int d2 = cblock[8 * 6];
+-			const int d3 = cblock[8 * 7];
+-			int t0, t1, t2, t3;
+-			BUTTERFLY(t0, t1, W7, W1, d3, d0);
+-			BUTTERFLY(t2, t3, W3, W5, d1, d2);
+-			b0 = t0 + t2;
+-			b3 = t1 + t3;
+-			t0 = (t0 - t2) >> 8;
+-			t1 = (t1 - t3) >> 8;
+-			b1 = (t0 + t1) * 181;
+-			b2 = (t0 - t1) * 181;
+-		}
+-
+-		cblock[8 * 0] = (a0 + b0) >> 17;
+-		cblock[8 * 1] = (a1 + b1) >> 17;
+-		cblock[8 * 2] = (a2 + b2) >> 17;
+-		cblock[8 * 3] = (a3 + b3) >> 17;
+-		cblock[8 * 4] = (a3 - b3) >> 17;
+-		cblock[8 * 5] = (a2 - b2) >> 17;
+-		cblock[8 * 6] = (a1 - b1) >> 17;
+-		cblock[8 * 7] = (a0 - b0) >> 17;
++	// Run four independent rows side by side. Transpose two 4x4
++	// groups, narrow only at the same places as the scalar row pass.
++	using Half = s16 __attribute__((vector_size(8)));
++	using Wide = s32 __attribute__((vector_size(16)));
++	using Unsigned = u32 __attribute__((vector_size(16)));
++	const auto transpose = [](Half &a, Half &b, Half &c, Half &d) {
++		const Half x0 = __builtin_shufflevector(a,b,0,4,2,6);
++		const Half x1 = __builtin_shufflevector(a,b,1,5,3,7);
++		const Half y0 = __builtin_shufflevector(c,d,0,4,2,6);
++		const Half y1 = __builtin_shufflevector(c,d,1,5,3,7);
++		a = __builtin_shufflevector(x0,y0,0,1,4,5);
++		b = __builtin_shufflevector(x1,y1,0,1,4,5);
++		c = __builtin_shufflevector(x0,y0,2,3,6,7);
++		d = __builtin_shufflevector(x1,y1,2,3,6,7);
++	};
++	const auto mul181 = [](Wide x) {
++		// Keep the 32-bit product, even for a damaged stream.
++		return ((Wide)((Unsigned)x * 181u)) >> 8;
++	};
++	for (int base = 0; base < 64; base += 32) {
++		Half c[8];
++		for (int r=0; r<4; ++r) {
++			std::memcpy(&c[r],   block+base+8*r,   8);
++			std::memcpy(&c[r+4], block+base+8*r+4, 8);
++		}
++		if (base) {
++			Half mask = c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7];
++			u64 bits;
++			std::memcpy(&bits, &mask, 8);
++			if (!bits) continue;
++		}
++		transpose(c[0],c[1],c[2],c[3]);
++		transpose(c[4],c[5],c[6],c[7]);
++		const auto wide = [&](int i){ return __builtin_convertvector(c[i],Wide); };
++		const Wide dc = wide(0)*2048 + 128, high = wide(2)*2048;
++		const Wide u = wide(3)*W6 + wide(1)*W2, v = wide(1)*W6 - wide(3)*W2;
++		const Wide a0 = dc + high + u, a1 = dc - high + v;
++		const Wide a2 = dc - high - v, a3 = dc + high - u;
++		const Wide p = wide(7)*W7 + wide(4)*W1, q = wide(4)*W7 - wide(7)*W1;
++		const Wide r = wide(5)*W3 + wide(6)*W5, s = wide(6)*W3 - wide(5)*W5;
++		const Wide b0 = p + r, b3 = q + s;
++		const Wide b1 = mul181((p-r)+(q-s)), b2 = mul181((p-r)-(q-s));
++		const auto half = [](Wide x){ return __builtin_convertvector(x>>8,Half); };
++		c[0] = half(a0+b0); c[1] = half(a1+b1);
++		c[2] = half(a2+b2); c[3] = half(a3+b3);
++		c[4] = half(a3-b3); c[5] = half(a2-b2);
++		c[6] = half(a1-b1); c[7] = half(a0-b0);
++		transpose(c[0],c[1],c[2],c[3]);
++		transpose(c[4],c[5],c[6],c[7]);
++		for(int row=0; row<4; ++row) {
++			std::memcpy(block+base+8*row,   &c[row],   8);
++			std::memcpy(block+base+8*row+4, &c[row+4], 8);
++		}
++	}
++
++	// Four independent columns. The row and column passes have different
++	// rounding rules. In particular shift the two odd differences separately.
++	using Row4 = s16 __attribute__((vector_size(8)));
++	using Wide4 = s32 __attribute__((vector_size(16)));
++	for (int i = 0; i < 8; i += 4) {
++		const auto get = [=](int row) {
++			Row4 r;
++			std::memcpy(&r, block + i + row * 8, sizeof(r));
++			return __builtin_convertvector(r, Wide4);
++		};
++		const auto put = [=](int row, Wide4 val) {
++			const Row4 r = __builtin_convertvector(val >> 17, Row4);
++			std::memcpy(block + i + row * 8, &r, sizeof(r));
++		};
++		const Wide4 dc = get(0) * 2048 + 65536;
++		const Wide4 e1 = get(1), e2 = get(2) * 2048, e3 = get(3);
++		const Wide4 u = e3 * W6 + e1 * W2, v = e1 * W6 - e3 * W2;
++		const Wide4 a0 = dc + e2 + u, a1 = dc - e2 + v;
++		const Wide4 a2 = dc - e2 - v, a3 = dc + e2 - u;
++		const Wide4 o0 = get(4), o1 = get(5), o2 = get(6), o3 = get(7);
++		const Wide4 p = o3 * W7 + o0 * W1, q = o0 * W7 - o3 * W1;
++		const Wide4 r = o1 * W3 + o2 * W5, s = o2 * W3 - o1 * W5;
++		const Wide4 d0 = (p - r) >> 8, d1 = (q - s) >> 8;
++		const Wide4 b0 = p + r, b1 = (d0 + d1) * 181;
++		const Wide4 b2 = (d0 - d1) * 181, b3 = q + s;
++		put(0, a0 + b0); put(7, a0 - b0);
++		put(1, a1 + b1); put(6, a1 - b1);
++		put(2, a2 + b2); put(5, a2 - b2);
++		put(3, a3 + b3); put(4, a3 - b3);
+ 	}
+ }
+ 
+ __ri static void IDCT_Copy(s16* block, u8* dest, const int stride)
+ {
++	using Row8 = s16 __attribute__((vector_size(16)));
++	using Bytes8 = u8 __attribute__((vector_size(8)));
++	// A flat block has a closed form with exactly the same two roundings.
++	// Test the entire AC payload, including coefficients left by a resumed VLC.
++	if (!(block[1] | block[2] | block[3])) {
++		Row8 other;
++		std::memcpy(&other, block, sizeof(other));
++		other[0] = 0;
++		for (int i = 1; i < 8; ++i) {
++			Row8 row;
++			std::memcpy(&row, block + i * 8, sizeof(row));
++			other |= row;
++		}
++		u64 halves[2];
++		std::memcpy(halves, &other, sizeof(other));
++		if (!(halves[0] | halves[1])) {
++			const int dc = (static_cast<s16>(static_cast<u16>(block[0]) << 3) + 32) >> 6;
++			const u64 line = static_cast<u64>(dc < 0 ? 0 : dc > 255 ? 255 : dc) * 0x0101010101010101ull;
++			for (int i = 0; i < 8; ++i) std::memcpy(dest + i * stride, &line, sizeof(line));
++			block[0] = 0;
++			return;
++		}
++	}
+ 	IDCT_Block(block);
+-
+-	for (int i = 0; i < 8; i++)
+-	{
+-		dest[0] = (g_idct_clip_lut.data() + 384)[block[0]];
+-		dest[1] = (g_idct_clip_lut.data() + 384)[block[1]];
+-		dest[2] = (g_idct_clip_lut.data() + 384)[block[2]];
+-		dest[3] = (g_idct_clip_lut.data() + 384)[block[3]];
+-		dest[4] = (g_idct_clip_lut.data() + 384)[block[4]];
+-		dest[5] = (g_idct_clip_lut.data() + 384)[block[5]];
+-		dest[6] = (g_idct_clip_lut.data() + 384)[block[6]];
+-		dest[7] = (g_idct_clip_lut.data() + 384)[block[7]];
+-
+-		std::memset(block, 0, 16);
+-
+-		dest += stride;
+-		block += 8;
+-	}
++	for (int i = 0; i < 8; ++i) {
++		Row8 row;
++		std::memcpy(&row, block + i * 8, sizeof(row));
++		row = row < 0 ? 0 : row;
++		row = row > 255 ? 255 : row;
++		const Bytes8 bytes = __builtin_convertvector(row, Bytes8);
++		std::memcpy(dest + i * stride, &bytes, sizeof(bytes));
++	}
++	std::memset(block, 0, sizeof(s16) * 64);
+ }
+ 
+ 
+@@ -619,12 +617,60 @@
+ 	s16 * dest = decoder.DCTblock;
+ 	u16 code;
+ 
++	// 8-bit prefixes cover all short AC symbols. Keep actual VLC entries
++	// so the split-coefficient resume state is identical on a FIFO stall.
++	struct ShortTable {
++		const DCTtab* code[2][256]{};
++		constexpr ShortTable() {
++			for(unsigned n=4; n<256; ++n) {
++				code[0][n]=n>=64u ? &DCT.next[(n>>4)-4u] : &DCT.tab0[n-4u];
++				code[1][n]=&DCT.tab0a[n-4u];
++			}
++		}
++	};
++	static constexpr ShortTable shortTable{};
++	const DCTtab* const* shortCodes = shortTable.code[decoder.intra_vlc_format && !decoder.mpeg1];
++
+ 	/* decode AC coefficients */
+   for (int i=1 + ipu_cmd.pos[4]; ; i++)
+   {
+ 	  switch (ipu_cmd.pos[5])
+ 	  {
+ 	  case 0:
++		// A single unaligned read always contains 25 usable bits. Take
++		// as many short codes and signs as fit without refilling a QWC.
++		// The ordinary parser handles escapes and every boundary.
++		// At most 9 bits precede the final prefix, which is at most
++		// 8 bits. At BP<=94 this leaves all 16 bits required by the
++		// sign look-ahead without changing FP, even if only one QWC exists.
++		while (g_BP.FP && g_BP.BP <= 94u) {
++			u32 bits = UBITS(25) << 7;
++			u32 left = 25u;
++			do {
++				const DCTtab* e = shortCodes[bits>>24];
++				if (!e || e->run > 64 || e->len >= left || e->len > 8u)
++					goto regular_ac;
++				tab = e;
++				g_BP.BP += e->len;
++				i += e->run;
++				if (i >= 64) {
++					ipu_cmd.pos[4] = 0;
++					return true;
++				}
++				const u32 used = e->len + 1u;
++				const int sign = -int((bits >> (32u-used)) & 1u);
++				int magnitude = (e->level * quantizer_scale * quant_matrix[i]) >> 4;
++				if (decoder.mpeg1) magnitude = (magnitude - 1) | 1;
++				int value = (magnitude ^ sign) - sign;
++				SATURATE(value);
++				dest[scan[i]] = static_cast<s16>(value);
++				++i;
++				++g_BP.BP;
++				bits <<= used;
++				left -= used;
++			} while (left >= 16u);
++		}
++	  regular_ac:
+ 		if (!GETWORD())
+ 		{
+ 		  ipu_cmd.pos[4] = i - 1;
+@@ -691,6 +737,32 @@
+ 		  return true;
+ 		}
+ 
++		// GETWORD has made 16 bits available. Finish a non-escape VLC
++		// entirely inside the first QWC whenever the following sign check
++		// would not refill or shift the FIFO. Keep the slow path for a
++		// resumed coefficient, the last bit or a word boundary.
++		if (tab->run == 64 && g_BP.BP + tab->len < 128u) {
++			g_BP.BP += tab->len;
++			ipu_cmd.pos[4] = 0;
++			return true;
++		}
++		if (tab->run < 64 && tab->len < 16 && g_BP.BP + tab->len <= 112u) {
++			g_BP.BP += tab->len;
++			i += tab->run;
++			if (i >= 64) {
++				ipu_cmd.pos[4] = 0;
++				return true;
++			}
++			int value = (tab->level * quantizer_scale * quant_matrix[i]) >> 4;
++			if (decoder.mpeg1) value = (value - 1) | 1;
++			const int sign = -int((code >> (15u - tab->len)) & 1u);
++			++g_BP.BP;
++			value = (value ^ sign) - sign;
++			SATURATE(value);
++			dest[scan[i]] = static_cast<s16>(value);
++			ipu_cmd.pos[5] = 0;
++			continue;
++		}
+ 		DUMPBITS(tab->len);
+ 
+ 		if (tab->run==64) /* end_of_block */
+@@ -1104,12 +1176,16 @@
+ 					ready_to_decode = false;
+ 					IPUCoreStatus.WaitingOnIPUFrom = false;
+ 					IPUCoreStatus.WaitingOnIPUTo = false;
+-					IPU_INT_PROCESS( 64); // Should probably be much higher, but myst 3 doesn't like it right now.
+ 					ipu_cmd.pos[1] = 2;
+-					return false;
++					if (!ps2xIpuInlineProcess())
++					{
++						IPU_INT_PROCESS(64);
++						return false;
++					}
+ 				}
+ 				pxAssert(decoder.ipu0_data > 0);
+-				uint read = ipu_fifo.out.write((u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data);
++				bool drained = false;
++				uint read = ps2xIpuQueueDecoded((const u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data, &drained);
+ 				decoder.AdvanceIpuDataBy(read);
+ 
+ 				if (decoder.ipu0_data != 0)
+@@ -1121,7 +1197,8 @@
+ 				}
+ 
+ 				mbaCount = 0;
+-				if (read)
++				if (drained) ipu_cmd.pos[1] = 3;
++				else if (read)
+ 				{
+ 					IPUCoreStatus.WaitingOnIPUFrom = true;
+ 					ipu_cmd.pos[1] = 3;
+@@ -1524,7 +1601,7 @@
+ 		}
+ 
+ 		pxAssert(decoder.ipu0_data > 0);
+-		uint read = ipu_fifo.out.write((u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data);
++		uint read = ps2xIpuQueueDecoded((const u32*)decoder.GetIpuDataPtr(), decoder.ipu0_data);
+ 		decoder.AdvanceIpuDataBy(read);
+ 
+ 		if (decoder.ipu0_data != 0)
+diff --git a/ps2xRuntime/src/lib/ipu/yuv2rgb.cpp b/ps2xRuntime/src/lib/ipu/yuv2rgb.cpp
+--- a/ps2xRuntime/src/lib/ipu/yuv2rgb.cpp
++++ b/ps2xRuntime/src/lib/ipu/yuv2rgb.cpp
+@@ -6,6 +6,9 @@
+ #include "IPU.h"
+ #include "IPU_MultiISA.h"
+ #include "yuv2rgb.h"
++#if defined(PLATFORM_VITA) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ 
+ // The IPU's colour space conversion conforms to ITU-R Recommendation BT.601 if anyone wants to make a
+ // faster or "more accurate" implementation, but this is the precise documented integer method used by
+@@ -43,7 +46,47 @@
+ 		}
+ }
+ 
+-#if defined(ARCH_X86)
++#if defined(PLATFORM_VITA) && defined(__ARM_NEON) && defined(ARCH_X86)
++// The compatibility header chooses the SSE symbol on 32-bit NEON. Work
++// directly on 8 chroma samples and share them between two luma rows.
++// The separate right shifts before adding green are significant.
++__ri void yuv2rgb_sse2()
++{
++	const auto &src = decoder.mb8;
++	auto &dst = decoder.rgb32;
++	static_assert(sizeof(dst.c[0]) == 64);
++	static_assert(IPU_BCB_COEFF == 258 && IPU_C_BIAS == 128);
++	const uint8x8_t toggle = vdup_n_u8(0x80u);
++	const uint8x16_t bias = vdupq_n_u8(IPU_Y_BIAS);
++	for (unsigned pair = 0; pair < 8; ++pair) {
++		const int16x8_t cb = vmovl_s8(vreinterpret_s8_u8(veor_u8(vld1_u8(src.Cb[pair]), toggle)));
++		const int16x8_t cr = vmovl_s8(vreinterpret_s8_u8(veor_u8(vld1_u8(src.Cr[pair]), toggle)));
++		const int16x8_t r = vshrq_n_s16(vmulq_n_s16(cr,IPU_RCR_COEFF),6);
++		const int16x8_t g = vaddq_s16(vshrq_n_s16(vmulq_n_s16(cr,IPU_GCR_COEFF),6),
++		                              vshrq_n_s16(vmulq_n_s16(cb,IPU_GCB_COEFF),6));
++		// 258 * (-128) would overflow an int16. Half the coefficient
++		// and one fewer shift give exactly the desired signed result.
++		const int16x8_t b = vshrq_n_s16(vmulq_n_s16(cb,IPU_BCB_COEFF/2),5);
++		const int16x8x2_t reds=vzipq_s16(r,r), greens=vzipq_s16(g,g), blues=vzipq_s16(b,b);
++		for (unsigned k = 0; k < 2; ++k) {
++			const unsigned y = pair*2u + k;
++			const uint8x16_t l = vqsubq_u8(vld1q_u8(src.Y[y]),bias);
++			const int16x8_t lo=vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_low_u8(l),vdup_n_u8(IPU_Y_COEFF)),6));
++			const int16x8_t hi=vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_high_u8(l),vdup_n_u8(IPU_Y_COEFF)),6));
++			const auto channel = [lo,hi](int16x8x2_t biasPair) {
++				return vcombine_u8(vqrshrun_n_s16(vaddq_s16(lo,biasPair.val[0]),1),
++				                   vqrshrun_n_s16(vaddq_s16(hi,biasPair.val[1]),1));
++			};
++			uint8x16x4_t rgba;
++			rgba.val[0]=channel(reds);
++			rgba.val[1]=channel(greens);
++			rgba.val[2]=channel(blues);
++			rgba.val[3]=vdupq_n_u8(0x80u);
++			vst4q_u8(reinterpret_cast<uint8_t *>(&dst.c[y][0]),rgba);
++		}
++	}
++}
++#elif defined(ARCH_X86)
+ 
+ // Suikoden Tactics FMV speed results: Reference - ~72fps, SSE2 - ~120fps
+ // An AVX2 version is only slightly faster than an SSE2 version (+2-3fps)
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
+--- a/ps2xRuntime/src/lib/ps2_ipu.cpp
++++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
+@@ -67,7 +67,34 @@
+ 
+ // ch4 (toIPU) state: chain/normal payloads are staged here and fed into the
+ // 8-qword in-FIFO on demand (upstream stalls the DMA on a full FIFO).
+-std::vector<u8> s_ch4Staging;
++// IPU input is a FIFO. A cursor keeps consuming a qword O(1) even when a
++// complete movie packet is staged. Release a consumed prefix only on append.
++struct InputStaging
++{
++    std::vector<u8> bytes;
++    size_t first = 0;
++
++    size_t size() const { return bytes.size() - first; }
++    bool empty() const { return first == bytes.size(); }
++    const u8 *data() const { return bytes.data() + first; }
++    void clear() { bytes.clear(); first = 0; }
++    void consumeQwords(unsigned n)
++    {
++        first += n * 16u;
++        if (empty()) clear();
++    }
++    void append(const u8 *src, size_t length)
++    {
++        if (!length) return;
++        if (first >= 4096u && first >= size())
++        {
++            bytes.erase(bytes.begin(), bytes.begin() + first);
++            first = 0;
++        }
++        bytes.insert(bytes.end(), src, src + length);
++    }
++};
++InputStaging s_ch4Staging;
+ bool s_ch4Active = false;
+ 
+ u32 s_ch4Madr = 0;
+@@ -121,25 +148,26 @@
+ 	int n = std::min(space, have);
+ 	if (s_ch4Qwc != 0)
+ 		n = std::min(n, static_cast<int>(s_ch4Qwc));
+-	while (n > 0)
+-	{
+-		mem128_t qw;
+-		std::memcpy(&qw, s_ch4Staging.data(), 16);
+-		if (ipu_fifo.in.write(qw._u32, 1) <= 0)
+-			break;
+-		s_ch4Staging.erase(s_ch4Staging.begin(), s_ch4Staging.begin() + 16);
+-		ipu1ch.madr += 16;
+-		if (s_ch4Qwc != 0)
+-			--s_ch4Qwc;
+-		--n;
+-
+-		// Upstream: once the FIFO has data again, restart a stalled command.
+-		if (ipuRegs.ctrl.BUSY && IPUCoreStatus.WaitingOnIPUTo)
+-		{
+-			IPUCoreStatus.WaitingOnIPUTo = false;
+-			s_pendingProcess = true;
+-		}
+-	}
++    if (n > 0)
++    {
++        // The input FIFO updates IFC and writepos, requests stop only at 8 QW,
++        // and invokes no callbacks. Keep one wakeup just as for single writes.
++        alignas(16) u32 payload[8u * 4u];
++        std::memcpy(payload, s_ch4Staging.data(), static_cast<unsigned>(n) * 16u);
++        const int done = ipu_fifo.in.write(payload, n);
++        if (done > 0)
++        {
++            s_ch4Staging.consumeQwords(done);
++            ipu1ch.madr += static_cast<u32>(done) * 16u;
++            if (s_ch4Qwc != 0)
++                s_ch4Qwc -= static_cast<u32>(done);
++            if (ipuRegs.ctrl.BUSY && IPUCoreStatus.WaitingOnIPUTo)
++            {
++                IPUCoreStatus.WaitingOnIPUTo = false;
++                s_pendingProcess = true;
++            }
++        }
++    }
+ 	CPU_SET_DMASTALL(DMAC_TO_IPU, s_ch4Staging.empty());
+ }
+ 
+@@ -165,14 +193,30 @@
+ 	if (readsize == 0)
+ 		return;
+ 
+-	for (u32 i = 0; i < readsize; ++i)
+-	{
+-		mem128_t qw;
+-		ipu_fifo.out.read(&qw, 1);
+-		if (s_mem)
+-			s_mem->write128(ipu0ch.madr, _mm_loadu_si128(reinterpret_cast<const __m128i *>(&qw)));
+-		ipu0ch.madr += 16;
+-	}
++    // A normal contiguous RDRAM destination can consume the FIFO directly.
++    // Preserve code-dirty tracking and fall back at address-space boundaries,
++    // on scratchpad/MMIO, or if the destination is unaligned.
++    const u32 size = readsize * 16u;
++    const u32 madr = ipu0ch.madr;
++    const bool regular = madr < PS2_RAM_SIZE || (madr >= 0x20000000u && madr < 0x40000000u);
++    const u32 phys = regular && s_mem ? s_mem->translateAddress(madr) : PS2_RAM_SIZE;
++    if (s_mem && !(madr & 15u) && size <= PS2_RAM_SIZE && phys <= PS2_RAM_SIZE - size)
++    {
++        s_mem->markModified(madr, size);
++        ipu_fifo.out.read(s_mem->getRDRAM() + phys, readsize);
++        ipu0ch.madr += size;
++    }
++    else
++    {
++		for (u32 i = 0; i < readsize; ++i)
++		{
++			mem128_t qw;
++			ipu_fifo.out.read(&qw, 1);
++			if (s_mem)
++				s_mem->write128(ipu0ch.madr, _mm_loadu_si128(reinterpret_cast<const __m128i *>(&qw)));
++			ipu0ch.madr += 16;
++		}
++    }
+ 
+ 	if (!s_ch3Unbounded)
+ 		ipu0ch.qwc -= readsize;
+@@ -204,6 +248,62 @@
+ }
+ 
+ } // namespace
++
++// In the synchronous IPU pump a decoded macroblock is pushed through
++// the same eight-qword FIFO many times. If there is no pending side
++// event, the intermediate full FIFOs drain without observable CPU work.
++// The pump gives IPU_PROCESS first priority. A fresh synchronous
++// continuation with an empty output FIFO just re-enters the same case.
++bool ps2xIpuInlineProcess()
++{
++    return s_pumping && !s_pendingProcess && !s_pendingFrom && !s_pendingTo &&
++        !(ipuCpuRegsShim.interrupt & (1u << IPU_PROCESS)) &&
++        ipuRegs.ctrl.BUSY && !ipuRegs.ctrl.OFC && ipu0ch.chcr.STR && ipu0ch.qwc;
++}
++
++// Preserve completion IRQs and the ordinary path on the final DMA block.
++// IDEC may continue inline only on an intermediate, fully drained block.
++u32 ps2xIpuQueueDecoded(const u32 *words, u32 count, bool *drained)
++{
++    const auto queued = [&]() { return ipu_fifo.out.write(words, count); };
++    if (!s_pumping || !s_mem || !s_ch3Active || !ipu0ch.chcr.STR ||
++        count <= 8u || count > 64u || (count & 7u) || !ipuRegs.ctrl.BUSY ||
++        ipuRegs.ctrl.OFC || ipu_fifo.out.readpos != ipu_fifo.out.writepos ||
++        s_pendingProcess || s_pendingFrom || s_pendingTo ||
++        IPUCoreStatus.WaitingOnIPUTo || IPUCoreStatus.WaitingOnIPUFrom ||
++        (!s_ch3Unbounded && ipu0ch.qwc < count))
++        return queued();
++    const u32 madr = ipu0ch.madr;
++    const u32 bytes = count * 16u;
++    const bool regular = madr < PS2_RAM_SIZE || (madr >= 0x20000000u && madr < 0x40000000u);
++    if (!regular || (madr & 15u) || madr > 0x40000000u - bytes)
++        return queued();
++    const u32 phys = s_mem->translateAddress(madr);
++    if (phys > PS2_RAM_SIZE - bytes || s_mem->translateAddress(madr + bytes - 1u) != phys + bytes - 1u)
++        return queued();
++    if (drained && (s_ch3Unbounded || ipu0ch.qwc > count) &&
++        !ipu_fifo.out.writepos && !(ipuCpuRegsShim.interrupt & (1u << DMAC_FROM_IPU)))
++    {
++        // A whole number of FIFO rotations. A write and its immediate
++        // matching read restore positions and OFC. Preserve even stale data.
++        s_mem->markModified(madr, bytes);
++        std::memcpy(s_mem->getRDRAM() + phys, words, bytes);
++        std::memcpy(ipu_fifo.out.data, words + (count - 8u) * 4u, 128u);
++        ipu0ch.madr += bytes;
++        if (!s_ch3Unbounded) ipu0ch.qwc -= count;
++        s_mem->ipuUpdateStadr(ipu0ch.madr);
++        *drained = true;
++        return count;
++    }
++    const u32 prefix = count - 8u;
++    s_mem->markModified(madr, prefix * 16u);
++    std::memcpy(s_mem->getRDRAM() + phys, words, prefix * 16u);
++    ipu0ch.madr += prefix * 16u;
++    if (!s_ch3Unbounded)
++        ipu0ch.qwc -= prefix;
++    s_mem->ipuUpdateStadr(ipu0ch.madr);
++    return prefix + ipu_fifo.out.write(words + prefix * 4u, 8u);
++}
+ 
+ void ps2xIpuCpuInt(u32 cause, u32 cycles)
+ {
+@@ -431,7 +531,7 @@
+ 			__m128i qw = s_mem->read128(ipu1ch.madr + i * 16u);
+ 			u8 bytes[16];
+ 			_mm_storeu_si128(reinterpret_cast<__m128i *>(bytes), qw);
+-			s_ch4Staging.insert(s_ch4Staging.end(), bytes, bytes + 16);
++			s_ch4Staging.append(bytes, 16u);
+ 		}
+ 	}
+ 	CPU_SET_DMASTALL(DMAC_TO_IPU, false);
+@@ -457,7 +557,7 @@
+ 	s_ch4Active = true;
+ 	s_ch4Qwc = 0; // chain transfers are tag-sized; completion = staging drained
+ 	if (data && sizeBytes)
+-		s_ch4Staging.insert(s_ch4Staging.end(), data, data + sizeBytes);
++		s_ch4Staging.append(data, sizeBytes);
+ 	CPU_SET_DMASTALL(DMAC_TO_IPU, false);
+ 	pump();
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,3 +1,5 @@
++#include "runtime/gs/gs_path1_queue.h"
++#include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/ps2_vu1.h"
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_address.h"
+@@ -1543,6 +1545,15 @@
+                     // buckets) legitimately chain thousands of empty NEXT tags per frame.
+                     const int kMaxChainTags = 1 << 18;
+                     std::vector<uint8_t> chainBuf;
++                    // The hint only affects allocation, never chain contents.
++                    // Do not retain large frames in the heap between submissions.
++                    static std::atomic<uint32_t> gifSizeHint{0};
++                    const bool path3Chain = channelBase == 0x1000A000u;
++                    if (path3Chain) {
++                        const uint32_t hint = gifSizeHint.load(std::memory_order_relaxed);
++                        if (hint >= 32u * 1024u && hint <= 1536u * 1024u)
++                            chainBuf.reserve(hint);
++                    }
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1604,6 +1615,22 @@
+ 
+                     while (tagsProcessed < kMaxChainTags)
+                     {
++                        // Empty NEXT buckets in ordinary RDRAM neither copy data
++                        // nor touch the return stack. Still observe TIE, IRQ, TADR,
++                        // last tag bits and the same per-tag loop bound.
++                        if (path3Chain && tagAddr <= PS2_RAM_SIZE - 16u) {
++                            uint32_t lo;
++                            std::memcpy(&lo, m_rdram + tagAddr, 4u);
++                            if ((lo & 0x7000ffffu) == 0x20000000u) {
++                                uint32_t target;
++                                std::memcpy(&target, m_rdram + tagAddr + 4u, 4u);
++                                lastTagUpper = lo >> 16;
++                                tagAddr = target & 0x7fffffffu;
++                                ++tagsProcessed;
++                                if (tieEnabled && (lo >> 31)) break;
++                                continue;
++                            }
++                        }
+                         const uint32_t currentTagAddr = tagAddr;
+                         const bool tagInSPR = isScratchpad(tagAddr);
+                         uint32_t physTag = 0;
+@@ -1737,6 +1764,12 @@
+                         pt.fromScratchpad = false;
+                         pt.srcAddr = 0;
+                         pt.qwc = 0;
++                        if (path3Chain) {
++                            const auto n = chainBuf.size();
++                            gifSizeHint.store(n <= 1536u * 1024u ?
++                                (static_cast<uint32_t>(n) + 16383u) & ~16383u : 0u,
++                                std::memory_order_relaxed);
++                        }
+                         pt.chainData = std::move(chainBuf);
+                         if (channelBase == 0x1000A000)
+                         {
+@@ -1940,7 +1973,11 @@
+         {
+             m_seenGifCopy = true;
+             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
++            if (m_gifArbiter && !m_path3Masked && m_path3MaskedFifo.empty() &&
++                p.chainData.size() >= 16u && p.chainData.size() <= UINT32_MAX)
++                m_gifArbiter->submitOwnedPath3(std::move(p.chainData));
++            else
++                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+         }
+         else if (p.qwc > 0)
+         {
+@@ -2175,6 +2212,7 @@
+ 
+ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+ {
++    gs_stream::Session::submit(m_gifArbiter,false,nullptr,0u);
+     if (m_path3Masked || m_path3MaskedFifo.empty())
+         return;
+ 
+@@ -2199,6 +2237,8 @@
+ 
+ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
+ {
++    const bool freePath=pathId==GifPathId::Path1 && drainImmediately && m_gifArbiter && m_gifArbiter->empty();
++    if (gs_stream::Session::submit(m_gifArbiter,freePath,data,sizeBytes)) return;
+     if (!data || sizeBytes < 16)
+         return;
+ 
+@@ -2212,6 +2252,9 @@
+         flushMaskedPath3Packets(false);
+     }
+ 
++    if (m_gifArbiter && pathId == GifPathId::Path1 && drainImmediately &&
++        m_gifArbiter->deliverImmediatePath1(data, sizeBytes))
++        return;
+     if (m_gifArbiter)
+         m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
+     else if (m_gifPacketCallback)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,7 +1,13 @@
+ #if defined(PLATFORM_VITA)
+ #include "vita_startup_trace.h"
+ #include <psp2/ctrl.h>
++#include <psp2/kernel/threadmgr.h>
++#include <pthread.h>
+ #include <psp2/power.h>
++#include <cstdint>
++extern "C" uint32_t manualRunLimit();
++extern "C" uint32_t savedManualKeys();
++extern "C" bool sampleManualKeys(uint32_t, bool, bool, uint32_t);
+ #endif
+ 
+ #if defined(__linux__)
+@@ -11,7 +17,9 @@
+ #include <sys/time.h>
+ #endif
+ #include <csignal>
++#include "runtime/gs/gs_path1_queue.h"
+ #include "ps2_runtime.h"
++#include "runtime/vu_replay.h"
+ #include "ps2_log.h"
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+@@ -391,11 +399,34 @@
+     }
+ }
+ 
++#if defined(PLATFORM_VITA)
++// Pair the pixels with their guest tick while the EE is at VBlank. The
++// presenter copies the latest finished pair, then scales without this lock.
++namespace {
++    struct FinishedPicture {
++        std::mutex lock;
++        uint64_t tick = 0;
++        uint32_t scene = 0, latchUs = 0;
++    } picture;
++}
++void publishGuestPicture(PS2Runtime &rt, uint64_t tick, uint32_t scene)
++{
++    const auto started = std::chrono::steady_clock::now();
++    std::lock_guard<std::mutex> hold(picture.lock);
++    rt.gs().latchHostPresentationFrame();
++    picture.tick = tick;
++    picture.scene = scene;
++    picture.latchUs += static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - started).count());
++}
++#endif
++
+ struct FrameUpload
+ {
+     bool guest = false;
+     bool varied = false;
+     uint64_t tick = std::numeric_limits<uint64_t>::max();
++    uint32_t scene = 0;
+ };
+ 
+ static FrameUpload UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight,
+@@ -417,20 +448,18 @@
+     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
+ #if defined(PLATFORM_VITA)
+-    const uint64_t currentTick = rt->memory().gs().vsyncTick.load(std::memory_order_acquire);
++    std::unique_lock<std::mutex> hold(picture.lock);
++    const uint64_t currentTick = picture.tick;
++    const uint32_t capturedScene = picture.scene;
++    frameLatchUs = picture.latchUs;
+ #else
+     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
+ #endif
+     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+     if (needsLatch)
+     {
+-#if defined(PLATFORM_VITA)
+-        const auto latchStarted = std::chrono::steady_clock::now();
+-#endif
++#if !defined(PLATFORM_VITA)
+         rt->gs().latchHostPresentationFrame();
+-#if defined(PLATFORM_VITA)
+-        frameLatchUs += static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+-            std::chrono::steady_clock::now() - latchStarted).count());
+ #endif
+         s_lastPresentationTick = currentTick;
+         s_hasLatchedInitialFrame = true;
+@@ -454,6 +483,9 @@
+                                                    &sourceFbp,
+                                                    &usedPreferredDisplaySource))
+     {
++#if defined(PLATFORM_VITA)
++        hold.unlock();
++#endif
+         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+         UpdateTexture(tex, blank.data);
+         UnloadImage(blank);
+@@ -465,6 +497,9 @@
+         cachedUpload = {};
+         return cachedUpload;
+     }
++#if defined(PLATFORM_VITA)
++    hold.unlock();
++#endif
+ 
+     PS2_IF_AGRESSIVE_LOGS({
+         static uint32_t s_uploadDebugCount = 0u;
+@@ -526,6 +561,9 @@
+     outHeight = height;
+     s_hasUploadedFrame = true;
+     cachedUpload = {!s_scratch.empty() && width != 0u && height != 0u, false, currentTick};
++#if defined(PLATFORM_VITA)
++    cachedUpload.scene = capturedScene;
++#endif
+ #if defined(PLATFORM_VITA)
+     if (cachedUpload.guest && !variedPictureSubmitted && s_scratch.size() >= 4u)
+     {
+@@ -1492,6 +1530,41 @@
+     return replaceFunction(address, func);
+ }
+ 
++namespace {
++    // An indirect callback consisting of exactly JR $ra and a NOP delay
++    // slot may have no named entry in the AOT table. Resolve only those
++    // two words in loaded executable RDRAM. No guesses for nearby targets.
++    bool isEmptyReturnLeaf(const PS2Memory &memory, uint32_t pc)
++    {
++        if (!pc || (pc & 3u) || pc > PS2_RAM_SIZE - 8u ||
++            !memory.isCodeAddress(pc) || !memory.isCodeAddress(pc + 7u))
++            return false;
++        // Existing PS2Memory exposes only a non-const accessor to the buffer.
++        const uint8_t *bytes = const_cast<PS2Memory&>(memory).getRDRAM();
++        if (!bytes) return false;
++        uint32_t words[2];
++        std::memcpy(words, bytes+pc, sizeof(words));
++        return words[0] == 0x03e00008u && words[1] == 0u;
++    }
++
++    void executeEmptyReturnLeaf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t pc=ctx->pc;
++        const uint32_t target=getRegU32(ctx,31);
++#if defined(PLATFORM_VITA)
++        static std::atomic<bool> noted{false};
++        if (!noted.load(std::memory_order_relaxed) && !noted.exchange(true,std::memory_order_relaxed))
++            vita_startup::diagnosticMarker("ee-return-leaf", pc);
++#endif
++        ctx->pc=target;
++#if defined(PS2X_STRICT_RETURN_DIAGNOSTICS) && PS2X_STRICT_RETURN_DIAGNOSTICS
++        (void)runtime->dispatchGuestBranch(rdram, ctx, target, pc, 0u, PS2Runtime::GuestBranchKind::Return, "JR $ra");
++#else
++        (void)pc; (void)rdram; (void)runtime;
++#endif
++    }
++}
++
+ bool PS2Runtime::hasFunction(uint32_t address) const
+ {
+     uint32_t slot = 0u;
+@@ -1500,7 +1573,7 @@
+         return true;
+     }
+ 
+-    return hasOverflowFunction(address);
++    return hasOverflowFunction(address) || isEmptyReturnLeaf(m_memory,address);
+ }
+ 
+ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
+@@ -1545,6 +1618,8 @@
+     {
+         return fn;
+     }
++
++    if (isEmptyReturnLeaf(m_memory,address)) return &executeEmptyReturnLeaf;
+ 
+     std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
+               << " tableBase=0x" << g_ps2RecompiledFunctionTableBase
+@@ -1636,6 +1711,12 @@
+     }
+     const MissingFunctionPolicy policy = missingFunctionPolicy();
+     const bool firstReport = !m_missingFunctionReported.exchange(true, std::memory_order_acq_rel);
++#if defined(PLATFORM_VITA)
++    if (firstReport) {
++        vita_startup::diagnosticMarker("ee-missing-from", sourcePc);
++        vita_startup::diagnosticMarker("ee-missing-to", targetPc);
++    }
++#endif
+ 
+     const uint32_t pc = ctx->pc;
+     const uint32_t ra = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[31], 0));
+@@ -2823,14 +2904,36 @@
+     vita_startup::diagnosticMarker("benchmark-iop-fast", vita_startup::benchmarkIopFastEnabled ? 1u : 0u);
+     const auto probeStarted = std::chrono::steady_clock::now();
+ #endif
+-    std::thread gameThread([&]()
++#if defined(PLATFORM_VITA)
++    constexpr size_t workerStackBytes = 1024u * 1024u;
++#endif
++    auto runWorker = [&]()
+                            {
+ #if defined(PLATFORM_VITA)
+-        vita_startup::diagnosticMarker("run-worker-start", static_cast<uint32_t>(sceKernelGetThreadId()));
++        const auto workerId = sceKernelGetThreadId();
++        vita_startup::diagnosticMarker("run-worker-start", static_cast<uint32_t>(workerId));
++        SceKernelThreadInfo workerInfo{};
++        workerInfo.size = sizeof(workerInfo);
++        const int stackInfo = sceKernelGetThreadInfo(workerId, &workerInfo);
++        if (stackInfo == 0 && workerInfo.stackSize > 0)
++        {
++            const auto allocated = static_cast<size_t>(workerInfo.stackSize);
++            vita_startup::diagnosticMarker("run-worker-stack", static_cast<uint32_t>(allocated));
++            if (allocated < workerStackBytes)
++            {
++                vita_startup::diagnosticMarker("run-worker-short-stack", static_cast<uint32_t>(allocated));
++                gameThreadFinished.store(true, std::memory_order_release);
++                return;
++            }
++        }
++        else
++            vita_startup::diagnosticMarker("run-worker-stack-unknown", static_cast<uint32_t>(stackInfo));
+ #endif
+         ThreadNaming::SetCurrentThreadName("GameThread");
+         try
+         {
++            gs_stream::Session rasterSession(&m_gifArbiter,&m_gs,[](void *p,const uint8_t *v,uint32_t n){static_cast<GS*>(p)->processGIFPacket(v,n);});
++            vu_replay::Session vuCache;
+             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+             m_eeScheduler->run();
+ #if defined(PLATFORM_VITA)
+@@ -2848,16 +2951,47 @@
+         {
+             std::cerr << "Error during program execution: unknown exception" << std::endl;
+         }
+-        gameThreadFinished.store(true, std::memory_order_release); });
+-
+-#if defined(PLATFORM_VITA)
++        gameThreadFinished.store(true, std::memory_order_release);
++    };
++#if defined(PLATFORM_VITA)
++    // Keep the closure alive until pthread_join. This is a native ARM stack,
++    // independent of the guest EE stack and the separate raster worker.
++    pthread_t gameThread{};
++    pthread_attr_t workerAttr;
++    vita_startup::diagnosticMarker("run-worker-request", static_cast<uint32_t>(workerStackBytes));
++    int workerError = pthread_attr_init(&workerAttr);
++    if (!workerError)
++    {
++        workerError = pthread_attr_setstacksize(&workerAttr, workerStackBytes);
++        if (!workerError)
++            workerError = pthread_create(&gameThread, &workerAttr, [](void *opaque) -> void * {
++                (*static_cast<decltype(runWorker) *>(opaque))();
++                return nullptr;
++            }, &runWorker);
++        pthread_attr_destroy(&workerAttr);
++    }
++    if (workerError)
++    {
++        vita_startup::diagnosticMarker("run-worker-create-failed", static_cast<uint32_t>(workerError));
++        gameThreadFinished.store(true, std::memory_order_release);
++    }
++#else
++    std::thread gameThread(runWorker);
++#endif
++
++#if defined(PLATFORM_VITA)
++    vita_startup::diagnosticMarker("showcase-route", 710u);
+     uint32_t nextProgressSecond = 15u;
+-    constexpr std::array<uint32_t, 4> benchmarkTicks{120u, 240u, 360u, 450u};
++    constexpr std::array<uint32_t, 14> benchmarkTicks{120u, 240u, 360u, 450u, 460u, 600u, 750u, 836u, 900u, 1100u, 1350u, 1410u, 1750u, 2000u};
+     size_t nextBenchmarkTick = 0u;
+     uint32_t renderedFrames = 0u;
+     uint32_t guestPresents = 0u;
+     uint64_t lastGuestUpload = std::numeric_limits<uint64_t>::max();
+     bool benchmarkInput = true;
++    const auto manualLimit=3200u;
++    vita_startup::diagnosticMarker("manual-limit-seconds",manualLimit);
++    vita_startup::diagnosticMarker("gpu-clock-mhz",uint32_t(scePowerGetGpuClockFrequency()));
++    vita_startup::diagnosticMarker("xbar-clock-mhz",uint32_t(scePowerGetGpuXbarClockFrequency()));
+     uint32_t idleInputPolls = 0u;
+     uint32_t frameUploadUs = 0u;
+     uint32_t framePresentUs = 0u;
+@@ -2938,11 +3072,19 @@
+         });
+ #if defined(PLATFORM_VITA)
+         const uint64_t guestTick = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
+-        if (benchmarkInput && guestTick >= 460u)
++        if (benchmarkInput && guestTick >= 1800u)
+         {
+             ps2_stubs::clearPadOverrideState();
+             benchmarkInput = false;
+             vita_startup::diagnosticMarker("manual-pad-vsync", static_cast<uint32_t>(guestTick));
++        }
++        const uint32_t sampleMs=uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::steady_clock::now()-probeStarted).count());
++        if (sampleManualKeys(controller.buttons,controllerResult>0,!benchmarkInput,sampleMs))
++        {
++            vita_startup::diagnosticMarker("manual-exit-chord",sampleMs);
++            requestStop();
++            break;
+         }
+         while (nextBenchmarkTick < benchmarkTicks.size() && guestTick >= benchmarkTicks[nextBenchmarkTick])
+         {
+@@ -2973,6 +3115,11 @@
+                 drawingStarted - uploadStarted).count());
+ #endif
+ 
++#if defined(PLATFORM_VITA)
++            extern void reportGuestTick(uint32_t, uint32_t);
++            reportGuestTick(static_cast<uint32_t>(uploaded.guest ? uploaded.tick : guestTick),
++                            uploaded.guest ? uploaded.scene : vita_startup::guestScene.load(std::memory_order_relaxed));
++#endif
+             BeginDrawing();
+             ClearBackground(BLACK);
+             const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+@@ -3041,6 +3188,13 @@
+             {
+                 vita_startup::diagnosticProgress(second, metric, value);
+             };
++            sample("gs-parallel", gs_stream::packets.load(std::memory_order_relaxed));
++            sample("gs-batches", gs_stream::pages.load(std::memory_order_relaxed));
++            sample("gs-inline", gs_stream::fallback.load(std::memory_order_relaxed));
++            sample("vu-reuse",vu_replay::hits.load(std::memory_order_relaxed));
++            sample("vu-saved",vu_replay::savedPairs.load(std::memory_order_relaxed));
++            sample("vu-slots",vu_replay::blocks.load(std::memory_order_relaxed));
++            sample("vu-large",vu_replay::overflow.load(std::memory_order_relaxed));
+             sample("frames", renderedFrames);
+             sample("guest-presents", guestPresents);
+             sample("window-idle-polls", idleInputPolls);
+@@ -3064,6 +3218,9 @@
+             sample("ee-iop-us", vita_startup::eeIopSampleUs.load(std::memory_order_relaxed));
+             sample("iop-idle-fast-steps", vita_startup::iopIdleFastSteps.load(std::memory_order_relaxed));
+             sample("arm-mhz", static_cast<uint32_t>(scePowerGetArmClockFrequency()));
++            sample("gpu-mhz",uint32_t(scePowerGetGpuClockFrequency()));
++            sample("xbar-mhz",uint32_t(scePowerGetGpuXbarClockFrequency()));
++            sample("pad-taps-saved",savedManualKeys());
+             sample("pad-samples", controllerSamples);
+             sample("pad-errors", controllerErrors);
+             sample("pad-host-press", startPresses);
+@@ -3080,10 +3237,12 @@
+             sample("mc-sync", vita_startup::memoryCardSyncCalls.load(std::memory_order_relaxed));
+             sample("mc-command", vita_startup::lastMemoryCardCommand.load(std::memory_order_relaxed));
+             sample("mc-result", vita_startup::lastMemoryCardResult.load(std::memory_order_relaxed));
+-            nextProgressSecond = (second / 30u + 1u) * 30u;
+-        }
+-        if (second >= vita_startup::bootTraceSeconds)
+-        {
++            const uint32_t period=second>=360u ? 120u : 30u;
++            nextProgressSecond = (second / period + 1u) * period;
++        }
++        if (second >= manualLimit || guestTick >= 1860u)
++        {
++            vita_startup::diagnosticMarker("showcase-stop-tick", static_cast<uint32_t>(guestTick));
+             vita_startup::diagnosticMarker("trace-time-complete", second);
+             requestStop();
+         }
+@@ -3173,13 +3332,23 @@
+     }
+ 
+     requestStop();
+-    if (gameThread.joinable())
+-    {
+-        gameThread.join();
+-#if defined(PLATFORM_VITA)
+-        vita_startup::diagnosticMarker("run-worker-joined");
+-#endif
+-    }
++#if defined(PLATFORM_VITA)
++    if (!workerError)
++    {
++        const int joinStatus = pthread_join(gameThread, nullptr);
++        if (!joinStatus)
++            vita_startup::diagnosticMarker("run-worker-joined");
++        else
++        {
++            // Do not destroy the captured runtime while the worker can access it.
++            vita_startup::diagnosticMarker("run-worker-join-failed", static_cast<uint32_t>(joinStatus));
++            while (!gameThreadFinished.load(std::memory_order_acquire))
++                sceKernelDelayThread(1000);
++        }
++    }
++#else
++    gameThread.join();
++#endif
+ 
+ #if defined(PLATFORM_VITA)
+     ps2_stubs::clearPadOverrideState();
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdio>
+ #include <chrono>
+ // Based on Blackline Interactive implementation
++#include "runtime/gs/gs_path1_queue.h"
+ #include "runtime/ps2_memory.h"
+ #include <cstring>
+ 
+@@ -57,6 +58,27 @@
+ namespace
+ {
+     constexpr uint8_t kGifFmtImage = 2u;
++
++    // An IMAGE transfer normally resumes inside another DIRECT. Some
++    // single-buffer callers append its final raw words after a tag-only
++    // DIRECT. Do not reinterpret a legal VIF opcode (including IRQ forms)
++    // or a partial tail as image bytes.
++    bool rawImageTail(const uint8_t *tail, uint32_t bytes, uint32_t pending)
++    {
++        if (!pending || (bytes & 15u) != 0u || bytes / 16u != pending) return false;
++        const uint8_t op = tail[3] & 0x7fu;
++        if (op >= 0x60u || op <= VIF_MARK) return false;
++        switch (op)
++        {
++        case VIF_FLUSHE: case VIF_FLUSH: case VIF_FLUSHA:
++        case VIF_MSCAL: case VIF_MSCALF: case VIF_MSCNT:
++        case VIF_STMASK: case VIF_STROW: case VIF_STCOL: case VIF_MPG:
++        case VIF_DIRECT: case VIF_DIRECTHL:
++            return false;
++        default:
++            return true;
++        }
++    }
+ 
+     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
+     {
+@@ -359,6 +381,7 @@
+ {
+     if (sizeBytes == 0u)
+         return;
++    gs_stream::Window rasterWindow;
+     g_vu1Trace.vif1Bytes.fetch_add(sizeBytes, std::memory_order_relaxed);
+     static const bool traceVu1 = std::getenv("PS2X_TRACE_VU1") != nullptr;
+     if (traceVu1)
+@@ -651,6 +674,13 @@
+                 feedPath2(data + pos, qwCount, directHl);
+ 
+             pos += qwCount * 16;
++            if (!truncated && m_vif1PendingPath2ImageQwc &&
++                rawImageTail(data+pos,sizeBytes-pos,m_vif1PendingPath2ImageQwc))
++            {
++                feedPath2(data+pos,m_vif1PendingPath2ImageQwc,directHl);
++                pos=sizeBytes;
++                break;
++            }
+             if (truncated)
+             {
+                 m_vif1DirectRemainQwc = (imm ? imm : 65536u) - qwCount;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1,5 +1,6 @@
+ #include <string>
+ #include "runtime/ps2_vu1.h"
++#include "runtime/vu_replay.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
+@@ -7,6 +8,9 @@
+ 
+ #include <algorithm>
+ #include <cfenv>
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -246,7 +250,13 @@
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+-    m_xgkick = {};
++    // The descriptor is reinitialized by startXgkick. The packet buffer
++    // is private scratch, and only the freshly filled prefix is consumed.
++    m_xgkick.active = false;
++    m_xgkick.copiedBytes = m_xgkick.currentTagEnd = m_xgkick.totalBytes = 0;
++    m_xgkick.cycleCredit = m_xgkick.sourceAddress = 0;
++    m_xgkick.issueCycle = 0;
++    m_xgkick.currentTagEop = false;
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -1117,12 +1127,34 @@
+         }
+ 
+         const uint32_t qwordOffset = m_xgkick.copiedBytes;
+-        for (uint32_t i = 0; i < 16u; ++i)
+-        {
+-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+-        }
+-        m_xgkick.copiedBytes += 16u;
++        // With a tag in flight, its entire checked payload is contiguous
++        // in the packet. Spend only the credits already earned. A pending
++        // header still advances by exactly one qword before validation.
++        uint32_t bytes = 16u;
++        if (m_xgkick.currentTagEnd > qwordOffset + 16u && m_xgkick.cycleCredit >= 2u)
++        {
++            const uint32_t more = std::min(m_xgkick.cycleCredit >> 1,
++                (m_xgkick.currentTagEnd - qwordOffset - 16u) >> 4);
++            m_xgkick.cycleCredit -= 2u * more;
++            bytes += 16u * more;
++        }
++        // The source offset and each validated packet are bounded by
++        // VU data memory, so the circular read can wrap at most once.
++        uint32_t source = m_xgkick.sourceAddress + qwordOffset;
++        if (source >= m_activeVuDataSize)
++            source -= m_activeVuDataSize;
++        auto *out = m_xgkick.packet.data() + qwordOffset;
++        const uint32_t available = m_activeVuDataSize - source;
++        if (bytes == 16u && available >= 16u)
++            std::memcpy(out, m_activeVuData + source, 16u);
++        else
++        {
++            const uint32_t first = std::min(bytes, available);
++            std::memcpy(out, m_activeVuData + source, first);
++            if (first < bytes)
++                std::memcpy(out + first, m_activeVuData, bytes - first);
++        }
++        m_xgkick.copiedBytes += bytes;
+ 
+         if (m_xgkick.currentTagEnd == 0u)
+         {
+@@ -1182,6 +1214,7 @@
+ 
+ void VU1Interpreter::dropXgkick()
+ {
++    if (auto *s=vu_replay::Session::current) s->cancel();
+     g_vu1Trace.xgkickDropped.fetch_add(1, std::memory_order_relaxed);
+     m_xgkick.active = false;
+ }
+@@ -1235,6 +1268,7 @@
+         }
+     }
+ 
++    if (auto *s=vu_replay::Session::current) s->push(m_xgkick.packet.data(),m_xgkick.totalBytes);
+     if (g_aotVerify.armed)
+         g_aotVerify.interpKicks.emplace_back(m_xgkick.packet.begin(), m_xgkick.packet.begin() + m_xgkick.totalBytes);
+     if (m_activeMemory)
+@@ -1273,7 +1307,12 @@
+             std::fprintf(stderr, "    data[0x%x] = %08x %08x %08x %08x\n", (sourceAddress / 16u + q) & 0x3FFu, w[0], w[1], w[2], w[3]);
+         }
+     }
+-    m_xgkick = {};
++    // Only the prefix overwritten by progressXgkick can be submitted.
++    // Reset the transfer descriptor without clearing 64 KiB on every kick.
++    m_xgkick.totalBytes = 0u;
++    m_xgkick.copiedBytes = 0u;
++    m_xgkick.currentTagEnd = 0u;
++    m_xgkick.currentTagEop = false;
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
+@@ -2058,7 +2097,7 @@
+     }
+     if (!diff.empty() && v.mismatches++ < 40)
+         std::fprintf(stderr, "[vu1aot-verify] run %llu start pc=0x%x:%s\n", (unsigned long long)v.runs, v.startPc, diff.c_str());
+-    if ((v.runs % 20000u) == 0u)
++    if (v.runs==1 || (v.runs % 2000u) == 0u)
+         std::fprintf(stderr, "[vu1aot-verify] %llu runs, %llu mismatching\n", (unsigned long long)v.runs, (unsigned long long)v.mismatches);
+     v.aotKicks.clear();
+     v.interpKicks.clear();
+@@ -2069,7 +2108,17 @@
+     // PS2X_VU1_AOT: use a compiled program for the current code image when one is registered.
+     // PS2X_VU1_DUMP_DIR=<dir>: write every new VU1 code image as vu1_<hash>.bin.
+     static const bool aotVerify = std::getenv("PS2X_VU1_AOT_VERIFY") != nullptr;
++#if defined(PLATFORM_VITA)
++    // VITA_VU_FLAG_FIFO
++    // VITA_VU_LAZY_EVENTS
++    // VITA_VU_FOLD
++    // VITA_VU_SCALAR_FAST
++    // VITA_COMPILED_VU1. The link adds only locally validated programs.
++    // Missing code images and in-flight pipelines stay on the interpreter.
++    constexpr bool aotEnabled = true;
++#else
+     static const bool aotEnabled = std::getenv("PS2X_VU1_AOT") != nullptr || aotVerify;
++#endif
+     static const char *dumpDir = std::getenv("PS2X_VU1_DUMP_DIR");
+     if (m_unit != Unit::VU1 || !memory || vuCode != memory->getVU1Code() || (!aotEnabled && !dumpDir))
+         return false;
+@@ -2125,8 +2174,45 @@
+     env.data = vuData;
+     env.kick = &VU1Interpreter::aotKickThunk;
+     env.user = this;
+-    if (!m_aotProgram(env))
+-        return false;
++    static const bool disableMemo=std::getenv("PS2X_TRACE_VU1") || std::getenv("PS2X_NO_VU_REUSE");
++    auto *session=vu_replay::Session::current;
++    if (disableMemo || g_vu1AotTraceHook || m_activeVuDataSize!=vu_replay::Tape::memory ||
++        m_activeVuData!=vuData || m_activeMemory!=memory || !vuData)
++        session=nullptr;
++    const auto *record=session?session->begin(memory->gs().vsyncTick.load(std::memory_order_relaxed),
++                                               m_aotProgram,m_state,vuData):nullptr;
++    if (record)
++    {
++        // AOT sends each XGKICK synchronously under the VU rounding mode.
++        // Re-submit every byte through the regular GIF arbitration path.
++        const int oldRound=std::fegetround();
++        std::fesetround(FE_TOWARDZERO);
++        uint32_t offset=0;
++        for(uint32_t i=0;i<record->count;++i)
++        {
++            memory->submitGifPacket(GifPathId::Path1,record->packets+offset,record->lengths[i]);
++            offset+=record->lengths[i];
++        }
++        std::fesetround(oldRound);
++        g_vu1Trace.xgkicks.fetch_add(record->count,std::memory_order_relaxed);
++        g_vu1Trace.xgkickBytes.fetch_add(offset,std::memory_order_relaxed);
++        std::memcpy(&m_state,&record->out,sizeof(m_state));
++        std::memcpy(vuData,record->output,vu_replay::Tape::memory);
++        env.pairs=record->pairs;
++    }
++    else
++    {
++        if (!m_aotProgram(env)) {
++            if (session) session->cancel();
++            return false;
++        }
++        if (session) session->finish(m_state,vuData,env.pairs);
++    }
++#if defined(PLATFORM_VITA)
++    static std::atomic<bool> reported{false};
++    if (!reported.load(std::memory_order_relaxed) && !reported.exchange(true,std::memory_order_relaxed))
++        vita_startup::diagnosticMarker("vu1-compiled-pairs", static_cast<uint32_t>(env.pairs));
++#endif
+     m_cycle += env.pairs;
+     m_state.cycles = m_cycle;
+     g_vu1Trace.vuCycles.fetch_add(env.pairs, std::memory_order_relaxed);

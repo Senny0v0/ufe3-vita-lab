@@ -1,0 +1,2863 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -56,6 +56,13 @@
+     include_directories(${sse2neon_SOURCE_DIR})
+     add_compile_definitions(USE_SSE2NEON)
+ 
++    if(NOT PS2X_IS_AARCH64_TARGET)
++        # ARM32 (PS Vita / armv7-a): NEON + hard-float are mandatory for the
++        # sse2neon path; the VitaSDK toolchain file sets no -mfpu at all.
++        message(STATUS "ARM32 target - adding NEON compiler flags")
++        add_compile_options(-march=armv7-a -mfpu=neon -mfloat-abi=hard)
++    endif()
++
+     if(PS2X_IS_AARCH64_TARGET AND APPLE)
+         # macOS ARM64 already uses optimal defaults
+         message(STATUS "macOS ARM64 - using default compiler flags")
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -73,3 +73,6 @@
+ install(DIRECTORY include/
+     DESTINATION include
+ )
++
++target_include_directories(ps2_iop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/src")
++target_compile_definitions(ps2_iop PRIVATE PLATFORM_VITA=1)
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -27,6 +27,7 @@
+         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        [[nodiscard]] uint32_t advanceIdlePolls(uint32_t limit) noexcept;
+ 
+         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -677,17 +677,20 @@
+         cpu.yielded = true;
+     }
+ 
+-    IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
+-    {
+-        for (auto &[id, thread] : m_threads)
+-        {
+-            if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
+-                thread.state = IopThreadState::Ready;
+-        }
+-
++    IopThread *IopKernel::beginNextReady(uint64_t currentCycle, uint64_t &nextWakeCycle)
++    {
+         IopThread *next = nullptr;
+         for (auto &[id, thread] : m_threads)
+         {
++            if (thread.state == IopThreadState::Delay)
++            {
++                if (thread.wakeCycle > currentCycle)
++                {
++                    nextWakeCycle = std::min(nextWakeCycle, thread.wakeCycle);
++                    continue;
++                }
++                thread.state = IopThreadState::Ready;
++            }
+             if (thread.state != IopThreadState::Ready)
+                 continue;
+             if (next == nullptr || thread.priority < next->priority ||
+@@ -702,17 +705,6 @@
+         next->cpu.stopped = false;
+         next->cpu.yielded = false;
+         return next;
+-    }
+-
+-    uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
+-    {
+-        uint64_t nextWake = fallback;
+-        for (const auto &[id, thread] : m_threads)
+-        {
+-            if (thread.state == IopThreadState::Delay)
+-                nextWake = std::min(nextWake, thread.wakeCycle);
+-        }
+-        return nextWake;
+     }
+ 
+     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -60,8 +60,7 @@
+         void sleepCurrent(IopCpuState &cpu);
+         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
+ 
+-        [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
+-        [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
++        [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle, uint64_t &nextWakeCycle);
+         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
+         void cleanupDeadThreads();
+         void terminateThreadsInRange(uint32_t base, uint32_t size);
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -365,9 +365,9 @@
+     // ponytail: block granularity and no DMA-access IRQA hits; per-sample timing only matters for real audio output.
+     bool IopMemory::spu2Advance(uint64_t now)
+     {
++        if (advanceSpu2ClockIfIdle(now))
++            return false;
+         m_spuNow = now;
+-        if (now < m_spuNext)
+-            return false;
+         m_spuNext = UINT64_MAX;
+         bool raised = false;
+         for (uint32_t core = 0; core < 2u; ++core)
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+--- a/ps2xIOP/src/emulator/core/iop_memory.h
++++ b/ps2xIOP/src/emulator/core/iop_memory.h
+@@ -72,6 +72,13 @@
+         // Minimal SPU2: voice address timing (ADPCM block flags) and IRQA. Returns true when an SPU2
+         // interrupt (IOP line 9) became pending at `now`.
+         [[nodiscard]] bool spu2Advance(uint64_t now);
++        [[nodiscard]] bool advanceSpu2ClockIfIdle(uint64_t now) noexcept
++        {
++            if (now >= m_spuNext)
++                return false;
++            m_spuNow = now;
++            return true;
++        }
+         [[nodiscard]] uint64_t spu2NextEvent(uint64_t limit) const;
+         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
+ 
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -21,11 +21,15 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <limits>
+ #include <map>
+ #include <optional>
+ #include <span>
+ #include <sstream>
+ #include <utility>
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -133,6 +137,7 @@
+             nextModuleId = 1;
+             moduleCursor = kModuleLoadBase;
+             totalCycles = 0;
++            idleUntilCycle = 0;
+             totalInstructions = 0;
+             eeCycleCarry = 0;
+             activeCpu = nullptr;
+@@ -557,6 +562,32 @@
+             servicingGuestCallbacks = false;
+         }
+ 
++        void invalidateIdleDeadline() noexcept
++        {
++            idleUntilCycle = 0;
++        }
++
++        [[nodiscard]] bool advanceIdleCycles(uint64_t cycles) noexcept
++        {
++#if defined(PLATFORM_VITA)
++            if (!vita_startup::benchmarkIopFastEnabled)
++                return false;
++#endif
++            const uint64_t target = totalCycles + cycles;
++            if (target <= totalCycles || target > idleUntilCycle ||
++                !memory.advanceSpu2ClockIfIdle(totalCycles))
++                return false;
++
++            // SPU2 observes the start of this step, just as in runCycles().
++            totalCycles = target;
++#if defined(PLATFORM_VITA)
++            constexpr uint32_t publishInterval = 4096u;
++            if ((++idleFastSteps & (publishInterval - 1u)) == 0u)
++                vita_startup::iopIdleFastSteps.fetch_add(publishInterval, std::memory_order_relaxed);
++#endif
++            return true;
++        }
++
+         void runCycles(uint64_t cycles) noexcept
+         {
+             try
+@@ -564,7 +595,15 @@
+                 const uint64_t target = totalCycles + cycles;
+                 while (totalCycles < target)
+                 {
+-                    if (memory.spu2Advance(totalCycles))
++                    // SPU2 updates its clock even when the IOP has no runnable thread.
++                    const bool spuInterrupt = memory.spu2Advance(totalCycles);
++                    if (!spuInterrupt && totalCycles < idleUntilCycle)
++                    {
++                        totalCycles = std::min(target, idleUntilCycle);
++                        continue;
++                    }
++                    invalidateIdleDeadline();
++                    if (spuInterrupt)
+                     {
+                         pendingDmaInterrupts[kSpu2Irq] = totalCycles;
+                         static const bool trace = std::getenv("PS2X_TRACE_SPU2") != nullptr;
+@@ -576,16 +615,17 @@
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
+                     timrman.serviceDue(totalCycles, *this);
+-                    IopThread *next = kernel.beginNextReady(totalCycles);
++                    uint64_t nextWake = std::numeric_limits<uint64_t>::max();
++                    IopThread *next = kernel.beginNextReady(totalCycles, nextWake);
+                     if (!next)
+                     {
+-                        uint64_t nextWake = kernel.nextWakeCycle(target);
+                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+                             nextWake = std::min(nextWake, completionCycle);
+                         if (!pendingGuestCallbacks.empty())
+                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                         nextWake = timrman.nextEventCycle(nextWake);
+                         nextWake = memory.spu2NextEvent(nextWake);
++                        idleUntilCycle = nextWake;
+                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
+                         continue;
+                     }
+@@ -598,6 +638,7 @@
+             }
+             catch (...)
+             {
++                invalidateIdleDeadline();
+                 // Runtime scheduling must never throw through EeScheduler::accountCycles().
+             }
+         }
+@@ -714,6 +755,10 @@
+         uint32_t nextModuleId = 1;
+         uint32_t moduleCursor = kModuleLoadBase;
+         uint64_t totalCycles = 0;
++        uint64_t idleUntilCycle = 0;
++#if defined(PLATFORM_VITA)
++        uint32_t idleFastSteps = 0;
++#endif
+         uint64_t totalInstructions = 0;
+         uint64_t eeCycleCarry = 0;
+         CpuState *activeCpu = nullptr;
+@@ -740,16 +785,19 @@
+ 
+     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
+     {
++        m_impl->invalidateIdleDeadline();
+         return m_impl->loadModule(path, arguments, argumentSize);
+     }
+ 
+     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
+     {
++        m_impl->invalidateIdleDeadline();
+         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
+     }
+ 
+     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
+     {
++        m_impl->invalidateIdleDeadline();
+         return m_impl->stopModule(moduleId, result);
+     }
+ 
+@@ -758,12 +806,33 @@
+         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
+         const uint64_t iopCycles = total / 8u;
+         m_impl->eeCycleCarry = total % 8u;
+-        if (iopCycles)
++        if (iopCycles && !m_impl->advanceIdleCycles(iopCycles))
+             m_impl->runCycles(iopCycles);
+     }
+ 
++    uint32_t IopEmulator::advanceIdlePolls(uint32_t limit) noexcept
++    {
++        // Each 32-cycle EE back edge contributes exactly four IOP cycles.
++        // A whole number of polls leaves the fractional EE carry unchanged.
++        constexpr uint64_t step = 4u;
++        auto &iop = *m_impl;
++        if (iop.totalCycles >= iop.idleUntilCycle)
++            return 0u;
++        const auto polls = std::min<uint64_t>(limit, (iop.idleUntilCycle - iop.totalCycles) / step);
++        if (polls < 2u)
++            return 0u;
++        const uint64_t target = iop.totalCycles + polls * step;
++        // The regular path calls SPU2 once at the start of each step. Refuse
++        // the batch before mutating either clock if even one block is due.
++        if (!iop.memory.advanceSpu2ClockIfIdle(target - step))
++            return 0u;
++        iop.totalCycles = target;
++        return static_cast<uint32_t>(polls);
++    }
++
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
++        m_impl->invalidateIdleDeadline();
+         return m_impl->rpc.handleRpc(request, *m_impl);
+     }
+ 
+@@ -774,6 +843,7 @@
+ 
+     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
+     {
++        m_impl->invalidateIdleDeadline();
+         m_impl->rpc.onSifTransfer(transfer);
+     }
+ 
+diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -25,6 +25,7 @@
+         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        [[nodiscard]] uint32_t advanceIdlePolls(uint32_t limit) noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -169,6 +169,11 @@
+         m_impl->emulator.runEeCycles(eeCycles);
+     }
+ 
++    uint32_t IopSubsystem::advanceIdlePolls(uint32_t limit) noexcept
++    {
++        return m_impl->emulator.advanceIdlePolls(limit);
++    }
++
+     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
+     {
+         for (const auto &service : m_impl->coreServices)
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -146,8 +146,6 @@
+     set(PS2X_VITA_REQUIRED_LIBRARY_NAMES
+         raylib
+         SDL2
+-        OpenSLES
+-        taihen_stub
+         SceAppMgr_stub
+         SceCtrl_stub
+         SceGxm_stub
+@@ -642,3 +640,10 @@
+ install(DIRECTORY include/
+     DESTINATION include
+ )
++
++target_include_directories(ps2_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
++target_include_directories(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
++set_source_files_properties(
++    src/runner/sub_0033ADF8_0x33adf8.cpp
++    src/runner/sub_00343990_0x343990.cpp
++    PROPERTIES COMPILE_OPTIONS "-marm;-O1;--param=ggc-min-expand=20" SKIP_PRECOMPILE_HEADERS ON)
+diff --git a/ps2xRuntime/cmake/ReleaseMode.cmake b/ps2xRuntime/cmake/ReleaseMode.cmake
+--- a/ps2xRuntime/cmake/ReleaseMode.cmake
++++ b/ps2xRuntime/cmake/ReleaseMode.cmake
+@@ -34,7 +34,8 @@
+         endif()
+     endif()
+ 
+-    if(IPO_SUPPORTED)
++    if(IPO_SUPPORTED AND NOT PS2X_IS_ARM_TARGET)
++        # LTO on ARM32/Vita is skipped: lto1-ltrans needs >7 GB for the 90 MB runner.
+         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+     else()
+         message(WARNING "Interprocedural optimization not supported: ${ipo_error}")
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -24,6 +24,7 @@
+     void TextureFlush() override;
+     void Sync(GSSyncReason reason) override;
+     PresentationFrame Present(const GSPresentationRequest &request) override;
++    static void RecyclePresentationBuffer(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height);
+ 
+     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
+     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,4 +1,8 @@
+ #include "runtime/ee_scheduler.h"
++#include "ps2x/iop/iop_subsystem.h"
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
+ 
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
+@@ -15,6 +19,11 @@
+ 
+ namespace
+ {
++#if defined(PLATFORM_VITA)
++    // This diagnostic process has one EE executor.
++    uint32_t eeProfileCall = 0;
++    constexpr uint32_t eeProfileMask = 4095;
++#endif
+     constexpr int KE_OK = 0;
+     constexpr int KE_ERROR = -1;
+     constexpr int KE_ILLEGAL_PRIORITY = -403;
+@@ -57,6 +66,26 @@
+     constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
+     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
++
++    // Only a register-stable byte poll in ordinary guest RAM is idempotent.
++    // Re-check the complete loop in memory, including the branch delay slot.
++    bool waitingOnRamByte(const R5900Context *ctx, const uint8_t *ram) noexcept
++    {
++        uint32_t code[7];
++        if (!ctx || !ram || ctx->in_delay_slot || (ctx->pc & 3u) != 0u ||
++            ctx->pc > PS2_RAM_SIZE - sizeof(code))
++            return false;
++        std::memcpy(code, ram + ctx->pc, sizeof(code));
++        const uint32_t rt = (code[0] >> 16) & 31u;
++        const uint32_t rs = (code[0] >> 21) & 31u;
++        // LBU rt,disp(rs); NOP x4; BEQ rt,zero,-6; NOP
++        if ((code[0] >> 26) != 0x24u || rt == 0u || rt == rs ||
++            (code[1] | code[2] | code[3] | code[4] | code[6]) != 0u ||
++            code[5] != (0x1000fffau | (rt << 21)) || GPR_U64(ctx, rt) != 0u)
++            return false;
++        const uint32_t addr = GPR_U32(ctx, rs) + static_cast<int16_t>(code[0]);
++        return addr < PS2_RAM_SIZE && !PS2Runtime::isSpecialAddress(addr) && ram[addr] == 0u;
++    }
+ 
+     template <typename Map>
+     int allocatePositiveId(int &nextId, const Map &objects)
+@@ -129,6 +158,9 @@
+     m_eventSequence = 0;
+     m_invocationSequence = 0;
+     m_vsyncTick = 0;
++#if defined(PLATFORM_VITA)
++    eeProfileCall = 0u;
++#endif
+     m_vsyncFlagAddress = 0;
+     m_vsyncTickAddress = 0;
+     m_gsVSyncCallback = 0;
+@@ -271,7 +303,15 @@
+                 publishIdleDebugContext();
+                 publishSnapshot();
+                 dumpIdleSnapshot(m_runtime, m_rdram, [this]() { return snapshot(); });
++#if defined(PLATFORM_VITA)
++                const auto idleStarted = std::chrono::steady_clock::now();
++#endif
+                 waitForEvent();
++#if defined(PLATFORM_VITA)
++                const auto idleUs = std::chrono::duration_cast<std::chrono::microseconds>(
++                    std::chrono::steady_clock::now() - idleStarted).count();
++                vita_startup::eeIdleUs.fetch_add(static_cast<uint32_t>(idleUs), std::memory_order_relaxed);
++#endif
+                 continue;
+             }
+             if (next)
+@@ -459,6 +499,37 @@
+ {
+     accountCycles(cycles);
+ 
++    // One executor owns EE RAM. Coalesce only already-taken back edges while
++    // that executor is polling a byte and the IOP has no work. Check at most
++    // once per 16 ordinary back edges to keep unrelated loops inexpensive.
++    static_assert(kGeneratedCheckpointCycles == 32u);
++    if (cycles == kGeneratedCheckpointCycles && (m_eeCycle & 511u) < cycles &&
++        !m_insideInterrupt && isExecutingGuest() && m_sliceEndCycle > m_eeCycle &&
++        !m_checkpointPending.load(std::memory_order_acquire) &&
++        !m_stopRequested.load(std::memory_order_acquire) &&
++        waitingOnRamByte(currentContext(), m_rdram))
++    {
++        const uint64_t deadline = std::min(m_sliceEndCycle, m_nextDeadlineCycle.load(std::memory_order_acquire));
++        if (deadline > m_eeCycle)
++        {
++            const uint64_t budget = std::min({deadline - m_eeCycle, uint64_t{65536u},
++                                               m_runtime.memory().cyclesUntilNextEeTimerInterrupt()});
++            const uint32_t merged = m_runtime.m_iopSubsystem->advanceIdlePolls(
++                static_cast<uint32_t>(budget / kGeneratedCheckpointCycles));
++            if (merged != 0u)
++            {
++                const uint32_t elapsed = merged * kGeneratedCheckpointCycles;
++                m_eeCycle += elapsed;
++                m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
++                if (m_pendingEeTimerInterrupts != 0u)
++                    m_checkpointPending.store(true, std::memory_order_release);
++#if defined(PLATFORM_VITA)
++                vita_startup::eeIdlePollsMerged.fetch_add(merged, std::memory_order_relaxed);
++#endif
++            }
++        }
++    }
++
+     if (m_checkpointPending.load(std::memory_order_acquire) ||
+         m_stopRequested.load(std::memory_order_acquire))
+     {
+@@ -493,8 +564,30 @@
+ {
+     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+     m_eeCycle += elapsed;
++#if defined(PLATFORM_VITA)
++    using Clock = std::chrono::steady_clock;
++    const bool profile = (++eeProfileCall & eeProfileMask) == 0u;
++    const auto clockStart = profile ? Clock::now() : Clock::time_point{};
++    const auto timerStart = profile ? Clock::now() : Clock::time_point{};
++#endif
+     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
++#if defined(PLATFORM_VITA)
++    const auto iopStart = profile ? Clock::now() : Clock::time_point{};
++#endif
+     m_runtime.advanceIopEeCycles(elapsed);
++#if defined(PLATFORM_VITA)
++    if (profile)
++    {
++        using Microseconds = std::chrono::microseconds;
++        const auto timerUs = std::chrono::duration_cast<Microseconds>(iopStart - timerStart).count();
++        const auto iopUs = std::chrono::duration_cast<Microseconds>(Clock::now() - iopStart).count();
++        const auto clockUs = std::chrono::duration_cast<Microseconds>(timerStart - clockStart).count();
++        vita_startup::eeClockSampleUs.fetch_add(static_cast<uint32_t>(clockUs), std::memory_order_relaxed);
++        vita_startup::eeTimerSampleUs.fetch_add(static_cast<uint32_t>(timerUs), std::memory_order_relaxed);
++        vita_startup::eeIopSampleUs.fetch_add(static_cast<uint32_t>(iopUs), std::memory_order_relaxed);
++        vita_startup::eeProfileSamples.fetch_add(1u, std::memory_order_relaxed);
++    }
++#endif
+     if (m_pendingEeTimerInterrupts != 0u)
+     {
+         m_checkpointPending.store(true, std::memory_order_release);
+@@ -1863,6 +1956,16 @@
+ void EeScheduler::processPendingEvents()
+ {
+     assertExecutor();
++    const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
++    if (!m_checkpointPending.load(std::memory_order_acquire) &&
++        m_pendingEeTimerInterrupts == 0u && (deadline == 0u || deadline > m_eeCycle))
++    {
++        applyPendingPreemption();
++        return;
++    }
++#if defined(PLATFORM_VITA)
++    vita_startup::schedulerWorkPasses.fetch_add(1u, std::memory_order_relaxed);
++#endif
+     processDueDeadlines();
+     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
+     m_pendingEeTimerInterrupts = 0u;
+@@ -1988,6 +2091,16 @@
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++#if defined(PLATFORM_VITA)
++        // Sample on the guest thread before publishing the VBlank. The
++        // display thread must never race a guest write to the task table.
++        if (m_rdram)
++        {
++            uint32_t scene;
++            std::memcpy(&scene, m_rdram + 0x0042ab5cu, sizeof(scene));
++            vita_startup::guestScene.store(scene, std::memory_order_relaxed);
++        }
++#endif
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -1,3 +1,7 @@
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
++
+ #include <cstdlib>
+ #include <cstdio>
+ #include "Common.h"
+@@ -374,6 +378,11 @@
+             g_mcLastResult = result;
+             g_mcCommandPending = true;
+             g_mcBusyPolls = 1u;
++#if defined(PLATFORM_VITA)
++            vita_startup::lastMemoryCardCommand.store(static_cast<uint32_t>(cmd), std::memory_order_relaxed);
++            vita_startup::lastMemoryCardResult.store(static_cast<uint32_t>(result), std::memory_order_relaxed);
++            vita_startup::memoryCardCommands.fetch_add(1u, std::memory_order_relaxed);
++#endif
+         }
+ 
+         void closeMcFilesLocked()
+@@ -1201,6 +1210,9 @@
+ 
+     void sceMcSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++#if defined(PLATFORM_VITA)
++        vita_startup::memoryCardSyncCalls.fetch_add(1u, std::memory_order_relaxed);
++#endif
+         const uint32_t cmdPtr = getRegU32(ctx, 5);
+         const uint32_t resultPtr = getRegU32(ctx, 6);
+         int32_t cmd = 0;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -5,6 +5,9 @@
+ #include "Common.h"
+ #include "Pad.h"
+ #include "runtime/ee_scheduler.h"
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
+ 
+ namespace ps2_stubs
+ {
+@@ -211,7 +214,11 @@
+             static const std::vector<PadScriptEntry> entries = []()
+             {
+                 std::vector<PadScriptEntry> parsed;
++#if defined(PLATFORM_VITA)
++                const char *env = vita_startup::benchmarkPadScript;
++#else
+                 const char *env = std::getenv("PS2X_PAD_SCRIPT");
++#endif
+                 if (!env)
+                     return parsed;
+                 static const std::pair<const char *, uint16_t> names[] = {
+@@ -377,7 +384,17 @@
+                 }
+             }
+ 
++#if defined(PLATFORM_VITA)
++            if (port == 0 && slot == 0)
++            {
++                applyPadScript(state, runtime);
++                if (!useOverride && vita_startup::nativeStartDown.load(std::memory_order_relaxed))
++                    setButton(state, kPadBtnStart, true);
++                vita_startup::padGuestTrace.record((state.buttons & kPadBtnStart) == 0u);
++            }
++#else
+             applyPadScript(state, runtime);
++#endif
+             if (std::getenv("PS2X_TRACE_PAD"))
+             {
+                 static uint32_t s_reads = 0u;
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -9,12 +9,18 @@
+ #include "ps2_log.h"
+ #include <atomic>
+ #include <algorithm>
++#include <bit>
++#include <bitset>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <fstream>
+ #include <iostream>
+ #include <stdexcept>
++#if defined(PLATFORM_VITA)
++#include <chrono>
++#include "vita_startup_trace.h"
++#endif
+ 
+ using namespace GSInternal;
+ 
+@@ -363,6 +369,83 @@
+         return frame.fbw != 0u || dw != 0u || dh != 0u || magh != 0u;
+     }
+ 
++    struct GSDisplayCircuit
++    {
++        GSFrameReg frame{};
++        GSDisplayReadOrigin origin{};
++        uint32_t width = 0u;
++        uint32_t height = 0u;
++        bool valid = false;
++    };
++
++    GSDisplayCircuit decodeDisplayCircuit(bool enabled, uint64_t dispfb, uint64_t display)
++    {
++        GSDisplayCircuit circuit{};
++        circuit.frame = decodeDisplayFrame(dispfb);
++        circuit.origin = decodeDisplayReadOrigin(dispfb);
++        decodeDisplaySize(display, circuit.width, circuit.height);
++        circuit.valid = enabled && hasDisplaySetup(display, circuit.frame);
++        return circuit;
++    }
++
++    bool matchesPreferredSource(const GSPresentationRequest &request, const GSFrameReg &frame)
++    {
++        return request.hasPreferredSource && request.preferredDestFbp == frame.fbp &&
++               (request.preferredSource.fbw != 0u || request.preferredSource.fbp != frame.fbp);
++    }
++
++    bool canUseBlackFallback(const GSFrameReg &frame)
++    {
++        static const bool disabled = std::getenv("PS2X_NO_BLACK_FALLBACK") != nullptr;
++        return !disabled && frame.fbp == 0u;
++    }
++
++    constexpr size_t kVramPageCount = GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE;
++    using PresentationPages = std::bitset<kVramPageCount>;
++
++    void markPresentationPages(PresentationPages &pages, const GSFrameReg &frame,
++                               GSDisplayReadOrigin origin, uint32_t width, uint32_t height, bool baseIsPages)
++    {
++        const bool wordLayout = frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24;
++        if (!wordLayout && frame.psm != GS_PSM_CT16 && frame.psm != GS_PSM_CT16S)
++            return;
++
++        constexpr auto wordPage = GSMem::PixelStorageTraits<GSMem::C32>::PageExtent();
++        constexpr auto halfwordPage = GSMem::PixelStorageTraits<GSMem::C16>::PageExtent();
++        const auto extent = wordLayout ? wordPage : halfwordPage;
++        const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
++        const uint32_t rowStride = (fbw * 64u) / extent.x;
++        const size_t base = baseIsPages ? frame.fbp : frame.fbp / GSMem::BLOCKS_PER_PAGE;
++        const uint32_t firstPageX = origin.x / extent.x;
++        const uint32_t lastPageX = (origin.x + width - 1u) / extent.x;
++        const uint32_t firstPageY = origin.y / extent.y;
++        const uint32_t lastPageY = (origin.y + height - 1u) / extent.y;
++        // A block-aligned preferred source can start inside a page. Its
++        // swizzled addresses can extend into the following page.
++        const bool spillsIntoNextPage = !baseIsPages && frame.fbp % GSMem::BLOCKS_PER_PAGE != 0u;
++        const uint32_t pageCount = lastPageX - firstPageX + 1u + spillsIntoNextPage;
++        for (uint32_t pageY = firstPageY; pageY <= lastPageY; ++pageY)
++        {
++            const size_t row = base + static_cast<size_t>(pageY) * rowStride + firstPageX;
++            for (uint32_t pageX = 0; pageX < pageCount; ++pageX)
++                pages[(row + pageX) % kVramPageCount] = true;
++        }
++    }
++
++    void markCircuitSnapshot(PresentationPages &pages, const GSPresentationRequest &request,
++                             const GSDisplayCircuit &circuit)
++    {
++        if (!circuit.valid)
++            return;
++
++        markPresentationPages(pages, circuit.frame, circuit.origin, circuit.width, circuit.height, true);
++        if (canUseBlackFallback(circuit.frame))
++        {
++            for (const GSFrameReg &candidate : request.contextFrames)
++                markPresentationPages(pages, candidate, {}, circuit.width, circuit.height, true);
++        }
++    }
++
+     struct GSPmodeState
+     {
+         bool enableCrt1 = false;
+@@ -399,15 +482,63 @@
+     {
+         if (pixels.empty() || width == 0u || height < 2u)
+             return;
+-        const std::vector<uint8_t> source = pixels;
++
++        // Each pair already contains the source row. The unpaired final row
++        // stays in place for either field parity.
++        const size_t stride = kHostFrameWidth * 4u;
++        const uint32_t sourceRow = oddField ? 1u : 0u;
++        const uint32_t destinationRow = 1u - sourceRow;
++        for (uint32_t y = 0; y + 1u < height; y += 2u)
++        {
++            std::memcpy(pixels.data() + (y + destinationRow) * stride,
++                        pixels.data() + (y + sourceRow) * stride,
++                        width * 4u);
++        }
++    }
++
++    void copySwizzled32BitDisplay(const uint8_t *vram, uint32_t base, uint32_t fbw,
++                                  uint32_t originX, uint32_t originY, uint32_t width, uint32_t height,
++                                  uint32_t alphaMask, uint8_t *output)
++    {
++        constexpr uint32_t blockWidth = 8u;
++        constexpr uint32_t blockMask = blockWidth - 1u;
+         for (uint32_t y = 0; y < height; ++y)
+         {
+-            uint32_t sourceY = ((y >> 1u) << 1u) + (oddField ? 1u : 0u);
+-            if (sourceY >= height)
+-                sourceY = height - 1u;
+-            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
+-                        source.data() + sourceY * kHostFrameWidth * 4u,
+-                        width * 4u);
++            const uint32_t sourceY = originY + y;
++            const auto &columns = GSPSMCT32::columnTable32[sourceY & blockMask];
++            uint8_t *row = output + y * kHostFrameWidth * 4u;
++            for (uint32_t x = 0; x < width;)
++            {
++                const uint32_t sourceX = originX + x;
++                const uint32_t firstColumn = sourceX & blockMask;
++                const uint32_t count = std::min(width - x, blockWidth - firstColumn);
++                const uint32_t blockAddress = GSPSMCT32::addrPSMCT32(base, fbw, sourceX & ~blockMask,
++                                                                   sourceY & ~blockMask);
++                const uint8_t *block = vram + (blockAddress & (GSMem::MEMORY_SIZE - 1u));
++                if (count == blockWidth)
++                {
++                    // CT32 stores four adjacent pairs in alternate 64-bit words.
++                    const uint64_t mask = uint64_t(alphaMask) | (uint64_t(alphaMask) << 32u);
++                    const uint8_t *first = block + columns[0] * 4u;
++                    for (uint32_t pair = 0; pair < 4u; ++pair)
++                    {
++                        uint64_t pixels;
++                        std::memcpy(&pixels, first + pair * 16u, sizeof(pixels));
++                        pixels |= mask;
++                        std::memcpy(row + x * 4u + pair * 8u, &pixels, sizeof(pixels));
++                    }
++                    x += count;
++                    continue;
++                }
++                for (uint32_t column = firstColumn; column < firstColumn + count; ++column)
++                {
++                    uint32_t pixel;
++                    std::memcpy(&pixel, block + columns[column] * 4u, sizeof(pixel));
++                    pixel |= alphaMask;
++                    std::memcpy(row + x * 4u, &pixel, sizeof(pixel));
++                    ++x;
++                }
++            }
+         }
+     }
+ 
+@@ -427,28 +558,311 @@
+         return GSInternal::clampU8(static_cast<int>(dst) + ((delta * static_cast<int>(factor)) / 255));
+     }
+ 
+-    uint32_t countNonBlackPixels(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+-    {
+-        uint32_t count = 0u;
++    // CT32/CT24 and Z32/Z24 each occupy one 8 KiB page per 64x32 pixels.
++    // Their swizzles permute pixels within a page, so a flat full-row fill
++    // needs neither an address lookup nor an indirect call per pixel.
++    bool fillPageRows(uint8_t *vram, uint32_t vramSize, const GSContext &ctx,
++                      int x0, int y0, int x1, int y1, bool color, uint32_t rgba,
++                      bool depth, uint32_t z)
++    {
++        const uint32_t pitch = ctx.frame.fbw;
++        if (!vram || vramSize < GSMem::MEMORY_SIZE || x0 != 0 || y0 < 0 || y1 < y0 ||
++            pitch == 0u || x1 + 1 != static_cast<int>(pitch * 64u) ||
++            (y0 & 31) != 0 || ((y1 + 1) & 31) != 0)
++            return false;
++        if ((color && ctx.frame.psm != GS_PSM_CT32 && ctx.frame.psm != GS_PSM_CT24) ||
++            (depth && ctx.zbuf.psm != GS_PSM_Z32 && ctx.zbuf.psm != GS_PSM_Z24))
++            return false;
++
++        constexpr uint32_t pageBytes = GSMem::GS_PAGE_SIZE;
++        constexpr uint32_t pages = GSMem::MEMORY_SIZE / pageBytes;
++        const uint32_t first = (static_cast<uint32_t>(y0) / 32u) * pitch;
++        const uint32_t count = (static_cast<uint32_t>(y1 + 1 - y0) / 32u) * pitch;
++        const uint32_t fb = ctx.frame.fbp + first;
++        const uint32_t zb = ctx.zbuf.zbp + first;
++        // A wrapping buffer or aliased color and depth planes require the
++        // original interleaved pixel order.
++        if ((color && fb + count > pages) || (depth && zb + count > pages) ||
++            (color && depth && fb < zb + count && zb < fb + count))
++            return false;
++
++        auto fill = [&](uint32_t base, uint32_t value, uint32_t preserve)
++        {
++            uint8_t *dst = vram + base * pageBytes;
++            const uint32_t bytes = count * pageBytes;
++            if (preserve == 0xffffffffu)
++                return;
++            if (preserve == 0u && value == (value & 0xffu) * 0x01010101u)
++            {
++                std::memset(dst, static_cast<int>(value & 0xffu), bytes);
++                return;
++            }
++            value &= ~preserve;
++            for (uint32_t i = 0; i < bytes; i += 4u)
++            {
++                uint32_t old = 0u;
++                if (preserve != 0u)
++                    std::memcpy(&old, dst + i, 4u);
++                const uint32_t pixel = (old & preserve) | value;
++                std::memcpy(dst + i, &pixel, 4u);
++            }
++        };
++        if (color)
++            fill(fb, rgba, ctx.frame.fbmsk | (ctx.frame.psm == GS_PSM_CT24 ? 0xff000000u : 0u));
++        if (depth)
++            fill(zb, z, ctx.zbuf.psm == GS_PSM_Z24 ? 0xff000000u : 0u);
++        return true;
++    }
++
++    struct HalfHeightArea
++    {
++        uint32_t x, y, u, v, width, height;
++    };
++
++    // MODULATE, alpha > 0, RGB32, standard or additive alpha blend.
++    inline void writeSpriteColor(uint8_t *dst, uint32_t color, const GSVertex &v, bool neutral, bool additive)
++    {
++        const int alpha = clampU8(((color >> 24) * v.a) >> 7);
++        if (alpha == 0)
++            return;
++        if (alpha == 128 && neutral)
++        {
++            std::memcpy(dst, &color, 4u);
++            return;
++        }
++        auto channel = [&](uint8_t src, uint8_t tint, uint8_t old) {
++            const int modulated = clampU8((src * tint) >> 7);
++            return clampU8((((modulated - (additive ? 0 : old)) * alpha) >> 7) + old);
++        };
++        dst[0] = channel(color, v.r, dst[0]);
++        dst[1] = channel(color >> 8, v.g, dst[1]);
++        dst[2] = channel(color >> 16, v.b, dst[2]);
++        dst[3] = static_cast<uint8_t>(alpha);
++    }
++
++    // With a twofold horizontal stretch, adjacent destination samples have
++    // a fixed 3:1 ratio. Each channel rounds independently, including alpha.
++    inline uint32_t quarterLerp(uint32_t center, uint32_t neighbor)
++    {
++        constexpr uint32_t lanes = 0x00ff00ffu;
++        auto mix = [](uint32_t a, uint32_t b) {
++            return ((((a & lanes) * 3u + (b & lanes) + 0x00020002u) >> 2u) & lanes);
++        };
++        return mix(center, neighbor) | (mix(center >> 8, neighbor >> 8) << 8);
++    }
++
++    bool blitDoubleWidth(uint8_t *vram, GSMem::TexturePageCache &cache, const GSPrimitiveBatch &batch)
++    {
++        if constexpr (std::endian::native != std::endian::little)
++            return false;
++        const auto &state = batch.state;
++        const auto &ctx = state.context;
++        const auto &tex = ctx.tex0;
++        const auto &v0 = batch.vertices[0];
++        const auto &v = batch.vertices[1];
++        if (tex.psm != GS_PSM_CT32 || tex.tbw != 5u || (tex.tbp0 & 31u) != 0u ||
++            state.textureWidth != 512 || state.textureHeight != 256 ||
++            !state.prim.fst || !state.prim.abe || !state.linearFilter ||
++            state.prim.fge || state.pabe || (ctx.fba & 1u) || tex.tfx || !tex.tcc ||
++            ctx.frame.psm != GS_PSM_CT32 || ctx.frame.fbw != 10u || ctx.frame.fbmsk ||
++            !ctx.zbuf.zmask || ctx.test != 0x3000du || (ctx.alpha & 0xffu) != 0x44u ||
++            (ctx.clamp & 15u) || (v0.u >> 4) || (v0.v >> 4) ||
++            (v.u >> 4) != 320 || (v.v >> 4) != 224)
++            return false;
++        // Include both the repeat-wrapped left tap at x=511 and the
++        // zero-weight lower row read at y=224. Reject aliases and wrapping.
++        const uint32_t srcPage = tex.tbp0 / 32u, srcEnd = srcPage + 7u * 5u + 8u;
++        const uint32_t dstEnd = ctx.frame.fbp + 7u * 10u;
++        constexpr uint32_t pages = GSMem::MEMORY_SIZE / GSMem::GS_PAGE_SIZE;
++        if (srcEnd > pages || dstEnd > pages || !(dstEnd <= srcPage || srcEnd <= ctx.frame.fbp))
++            return false;
++
++        const uint32_t frame = framePageBaseToBlock(ctx.frame.fbp);
++        const bool neutral = v.r == 128u && v.g == 128u && v.b == 128u && v.a == 128u;
++        alignas(16) uint32_t line[322];
++        for (uint32_t y = 0; y < 224u; ++y)
++        {
++            const auto left = GSPSMCT32::addrPSMCT32(tex.tbp0, 5u, 511u, y);
++            // The second tap, x=0, evicts the first cached page. All later
++            // samples see stable VRAM because source and target are disjoint.
++            std::memcpy(line, y == 0 ? cache.Resolve(vram, left) : vram + left, 4u);
++            copySwizzled32BitDisplay(vram, tex.tbp0, 5u, 0u, y, 321u, 1u, 0u,
++                                      reinterpret_cast<uint8_t *>(line + 1));
++            const auto &columns = GSPSMCT32::columnTable32[y & 7u];
++            for (uint32_t x = 0; x < 640u; x += 8u)
++            {
++                auto *block = vram + (GSPSMCT32::addrPSMCT32(frame, 10u, x, y) & ~255u);
++                for (uint32_t i = 0; i < 4u; ++i)
++                {
++                    const uint32_t index = x / 2u + i + 1u;
++                    const auto center = line[index];
++                    auto *dst = block + columns[2u * i] * 4u;
++                    writeSpriteColor(dst, quarterLerp(center, line[index - 1u]), v, neutral, false);
++                    writeSpriteColor(dst + 4, quarterLerp(center, line[index + 1u]), v, neutral, false);
++                }
++            }
++        }
++        cache.Invalidate();
++        (void)cache.Resolve(vram, GSPSMCT32::addrPSMCT32(tex.tbp0, 5u, 320u, 224u));
++        return true;
++    }
++
++    // For 1:1 horizontal and 2:1 vertical sprites the fixed UV phase is
++    // unchanged by clipping. Check the exact state and memory footprint.
++    bool canBlitHalfHeight(const GSPrimitiveBatch &batch, int width, int height, const HalfHeightArea &area)
++    {
++        const auto &state = batch.state;
++        const auto &ctx = state.context;
++        const auto &tex = ctx.tex0;
++        const auto &v0 = batch.vertices[0];
++        const auto &v1 = batch.vertices[1];
++        const bool indexed = tex.psm == GS_PSM_T8;
++        if ((!indexed && tex.psm != GS_PSM_CT32) || !state.prim.fst || !state.prim.abe ||
++            !state.linearFilter || state.prim.fge || state.pabe || (ctx.fba & 1u) ||
++            ctx.frame.psm != GS_PSM_CT32 || ctx.frame.fbmsk != 0u || !ctx.zbuf.zmask ||
++            ctx.test != 0x3000du || ((ctx.alpha & 0xffu) != 0x44u && (ctx.alpha & 0xffu) != 0x48u) ||
++            tex.tfx != 0u || !tex.tcc || (ctx.clamp & 15u) != 0u ||
++            area.x + area.width > ctx.frame.fbw * 64u || area.y + area.height > 2048u ||
++            width > 1024 || height > 512 ||
++            (v1.u >> 4) - (v0.u >> 4) != width || (v1.v >> 4) - (v0.v >> 4) != height * 2 ||
++            state.textureWidth < area.u + area.width || state.textureHeight < area.v + area.height * 2u ||
++            !std::has_single_bit(static_cast<uint32_t>(state.textureWidth)) ||
++            !std::has_single_bit(static_cast<uint32_t>(state.textureHeight)) ||
++            tex.tbw < (indexed ? 2u : 1u) || (indexed && area.width * area.height < 128u))
++            return false;
++
++        // Include the rightmost zero-weight tap. A read-after-write, GS
++        // address wrap or partially shared page must retain scalar ordering.
++        constexpr uint32_t pageBytes = GSMem::GS_PAGE_SIZE;
++        const uint32_t srcPageWidth = indexed ? 128u : 64u;
++        const uint32_t srcPageHeight = indexed ? 64u : 32u;
++        const uint32_t pitch = indexed ? (tex.tbw / 2u) : tex.tbw;
++        const uint32_t srcBegin = (tex.tbp0 / 32u) * pageBytes;
++        const uint32_t lastU = std::min<uint32_t>(area.u + area.width, state.textureWidth - 1u);
++        const uint32_t lastV = area.v + area.height * 2u - 1u;
++        const uint32_t srcPages = lastV / srcPageHeight * pitch + lastU / srcPageWidth + 1u;
++        const uint32_t srcEnd = (tex.tbp0 + srcPages * 32u + 31u) / 32u * pageBytes;
++        const uint32_t dstBegin = ctx.frame.fbp * pageBytes;
++        const uint32_t dstEnd = dstBegin + ((area.y + area.height + 31u) / 32u) * ctx.frame.fbw * pageBytes;
++        return srcEnd <= GSMem::MEMORY_SIZE && dstEnd <= GSMem::MEMORY_SIZE &&
++               (srcEnd <= dstBegin || dstEnd <= srcBegin);
++    }
++
++    template<bool Indexed>
++    void blitHalfHeight(uint8_t *vram, GSMem::TexturePageCache &cache, const GSPrimitiveBatch &batch,
++                        const HalfHeightArea &area, const uint32_t *palette)
++    {
++        const auto &ctx = batch.state.context;
++        const auto &tex = ctx.tex0;
++        const auto &v = batch.vertices[1];
++        const uint32_t frame = framePageBaseToBlock(ctx.frame.fbp);
++        const bool additive = (ctx.alpha & 0xffu) == 0x48u;
++        const bool neutral = !additive && v.r == 128u && v.g == 128u && v.b == 128u && v.a == 128u;
++        const uint32_t wrap = batch.state.textureWidth - 1u;
++        bool firstPage = true;
++        auto address = [&](uint32_t x, uint32_t y) {
++            if constexpr (Indexed)
++                return GSPSMT8::addrPSMT8(tex.tbp0, tex.tbw, x, y);
++            else
++                return GSPSMCT32::addrPSMCT32(tex.tbp0, tex.tbw, x, y);
++        };
++        for (uint32_t rowIndex = 0; rowIndex < area.height; ++rowIndex)
++        {
++            const uint32_t sy = area.v + rowIndex * 2u;
++            const uint32_t y = area.y + rowIndex;
++            for (uint32_t offset = 0; offset < area.width;)
++            {
++                const uint32_t x = area.x + offset;
++                const uint32_t sx = area.u + offset;
++                const uint32_t count = std::min({8u - (x & 7u), 8u - (sx & 7u), area.width - offset});
++                const uint32_t block = address(sx, sy) & ~255u;
++                const uint32_t below = (sy & 7u) == 7u ? (address(sx, sy + 1u) & ~255u) : block;
++                const bool splitPage = ((block ^ below) & ~(GSMem::GS_PAGE_SIZE - 1u)) != 0u;
++                const auto *source = cache.Resolve(vram, block);
++                const auto *lower = splitPage ? vram + below : cache.Resolve(vram, below);
++                auto *dest = vram + (GSPSMCT32::addrPSMCT32(frame, ctx.frame.fbw, x, y) & ~255u);
++                auto fetch = [&](const uint8_t *data, uint32_t u, uint32_t row) -> uint32_t {
++                    if constexpr (Indexed)
++                        return palette[data[GSPSMT8::columnTable8[row & 15u][u & 15u]]];
++                    else
++                    {
++                        uint32_t color;
++                        std::memcpy(&color, data + GSPSMCT32::columnTable32[row & 7u][u & 7u] * 4u, 4u);
++                        return color;
++                    }
++                };
++                for (uint32_t i = 0; i < count; ++i)
++                {
++                    // fx = 0, fy = 1/2. Average RGBA independently, rounding
++                    // half up as in lerpChannel, before applying modulation.
++                    const uint32_t top = fetch(source, sx + i, sy);
++                    // The first cached page may predate a VRAM write. At
++                    // its boundary the zero-weight upper-right tap evicts
++                    // it before the lower-left sample reloads that page.
++                    if (splitPage && i == 0)
++                    {
++                        // Odd vertical origins can step across a page. The
++                        // first lower-row tap evicts any stale upper page.
++                        cache.Invalidate();
++                        source = vram + block;
++                        firstPage = false;
++                    }
++                    else if (firstPage && i + 1u == count)
++                    {
++                        const uint32_t next = address((sx + count) & wrap, sy);
++                        if (((next ^ block) & ~(GSMem::GS_PAGE_SIZE - 1u)) != 0u)
++                        {
++                            (void)cache.Resolve(vram, next);
++                            lower = cache.Resolve(vram, below);
++                            firstPage = false;
++                        }
++                    }
++                    const uint32_t bottom = fetch(lower, sx + i, sy + 1u);
++                    const uint32_t avg = (top | bottom) - (((top ^ bottom) & 0xfefefefeu) >> 1);
++                    auto *dst = dest + GSPSMCT32::columnTable32[y & 7u][(x + i) & 7u] * 4u;
++                    writeSpriteColor(dst, avg, v, neutral, additive);
++                }
++                offset += count;
++            }
++            // The scalar filter also touches u + 1 on the final pixel,
++            // which can select a different cached page for subsequent draws.
++            (void)cache.Resolve(vram, address((area.u + area.width) & wrap, sy + 1u));
++        }
++    }
++
++    bool hasNonBlackPixel(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++    {
+         for (uint32_t y = 0; y < height; ++y)
+         {
+             const uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
+             for (uint32_t x = 0; x < width; ++x)
+             {
+                 if (row[x * 4u] != 0u || row[x * 4u + 1u] != 0u || row[x * 4u + 2u] != 0u)
+-                    ++count;
++                    return true;
+             }
+         }
+-        return count;
++        return false;
+     }
+ }
+ 
+ GSCpuBackend::GSCpuBackend()
+ {
+     using namespace GSMem;
++#if defined(PLATFORM_VITA)
++    // VitaSDK ships a single-threaded libstdc++: __gthread_once is a stub that
++    // makes std::call_once throw std::system_error(-1) ("Unknown error").
++    // Single-threaded build => a plain flag is sufficient and side-effect free.
++    static bool lookupTablesDone = false;
++    if (!lookupTablesDone)
++    {
++        lookupTablesDone = true;
++        InitLookupTables();
++    }
++#else
+     static std::once_flag lookupTablesOnce;
+     std::call_once(lookupTablesOnce, []()
+                    { InitLookupTables(); });
++#endif
+     for (size_t i = 0; i < kPsmHandlerCount; ++i)
+     {
+         switch (i)
+@@ -1133,6 +1547,15 @@
+     const uint32_t c01 = samplePoint(u0, v1);
+     const uint32_t c11 = samplePoint(u1, v1);
+ 
++    // Retain all four reads above, including their texture-cache effects.
++    if (fx == 0.0f)
++    {
++        if (fy == 0.0f)
++            return c00;
++        if (fy == 0.5f)
++            return (c00 | c01) - (((c00 ^ c01) & 0xfefefefeu) >> 1u);
++    }
++
+     const uint8_t r = lerpChannel(static_cast<uint8_t>(c00 & 0xFFu),
+                                   static_cast<uint8_t>(c10 & 0xFFu),
+                                   static_cast<uint8_t>(c01 & 0xFFu),
+@@ -1210,6 +1633,30 @@
+         const int texW = state.textureWidth;
+         const int texH = state.textureHeight;
+ 
++        if (m_vramSize >= GSMem::MEMORY_SIZE && unclippedX0 == 0 && unclippedY0 == 0 &&
++            drawX0 == 0 && drawY0 == 0 && spanX == 640 && spanY == 224 &&
++            drawX1 == 639 && drawY1 == 223 && blitDoubleWidth(m_vram, m_texturePageCache, batch))
++            return;
++
++        const HalfHeightArea area{
++            static_cast<uint32_t>(drawX0), static_cast<uint32_t>(drawY0),
++            static_cast<uint32_t>((v0.u >> 4) + drawX0 - unclippedX0),
++            static_cast<uint32_t>((v0.v >> 4) + 2 * (drawY0 - unclippedY0)),
++            static_cast<uint32_t>(drawX1 - drawX0 + 1), static_cast<uint32_t>(drawY1 - drawY0 + 1)};
++        if (m_vramSize >= GSMem::MEMORY_SIZE && canBlitHalfHeight(batch, spanX, spanY, area))
++        {
++            if (tex.psm == GS_PSM_T8)
++            {
++                std::array<uint32_t, 256> palette;
++                for (uint32_t i = 0; i < palette.size(); ++i)
++                    palette[i] = LookupCLUT(state, static_cast<uint8_t>(i), tex.cpsm, tex.csm, tex.csa, tex.psm);
++                blitHalfHeight<true>(m_vram, m_texturePageCache, batch, area, palette.data());
++            }
++            else
++                blitHalfHeight<false>(m_vram, m_texturePageCache, batch, area, nullptr);
++            return;
++        }
++
+         float u0f, v0f, u1f, v1f;
+         if (state.prim.fst)
+         {
+@@ -1270,6 +1717,16 @@
+     }
+     else
+     {
++        if (!state.prim.fge && !state.prim.abe && (ctx.test & (1ull << 14)) == 0u &&
++            ((ctx.test >> 17) & 3u) == 1u)
++        {
++            const auto mask = classifyAlphaTest(ctx.test, a, ctx.frame.psm);
++            const uint8_t outA = (ctx.fba & 1u) ? static_cast<uint8_t>(a | 0x80u) : a;
++            if (mask.writeRgb == mask.writeAlpha &&
++                fillPageRows(m_vram, m_vramSize, ctx, drawX0, drawY0, drawX1, drawY1,
++                             mask.writeRgb, pack32(r, g, b, outA), mask.writeDepth && !ctx.zbuf.zmask, z1))
++                return;
++        }
+         for (int y = drawY0; y <= drawY1; ++y)
+             for (int x = drawX0; x <= drawX1; ++x)
+                 WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
+@@ -1599,6 +2056,28 @@
+         return;
+     }
+ 
++    // Equal CT32 strides and complete page rows have identical swizzles
++    // in the two surfaces. Copying their physical bytes saves two address
++    // translations per pixel. Aliases keep the ordered TRXPOS traversal.
++    const auto &blt = m_transfer.bitbltbuf;
++    const auto &pos = m_transfer.trxpos;
++    if (m_vramSize >= GSMem::MEMORY_SIZE && blt.spsm == GS_PSM_CT32 && blt.dpsm == GS_PSM_CT32 &&
++        blt.sbw == blt.dbw && blt.sbw * 64u == rrw && (rrh & 31u) == 0u &&
++        ((blt.sbp | blt.dbp) & 31u) == 0u && !(pos.ssax | pos.ssay | pos.dsax | pos.dsay))
++    {
++        const uint64_t bytes = uint64_t(rrw) * rrh * 4u;
++        const uint64_t in = uint64_t(blt.sbp) * 256u;
++        const uint64_t out = uint64_t(blt.dbp) * 256u;
++        if (in + bytes <= GSMem::MEMORY_SIZE && out + bytes <= GSMem::MEMORY_SIZE &&
++            (in + bytes <= out || out + bytes <= in))
++        {
++            std::memcpy(m_vram + out, m_vram + in, static_cast<size_t>(bytes));
++            m_transferState.copiedPixels = total;
++            m_transferState.direction = 3u;
++            return;
++        }
++    }
++
+     for (uint32_t pixel = 0; pixel < total; ++pixel)
+     {
+         uint32_t x = pixel % rrw;
+@@ -1732,6 +2211,8 @@
+                                 (static_cast<uint32_t>(g) << 8u) |
+                                 (static_cast<uint32_t>(b) << 16u) |
+                                 (static_cast<uint32_t>(a) << 24u);
++        if (fillPageRows(m_vram, m_vramSize, context, x0, y0, x1, y1, true, source, false, 0u))
++            return true;
+         for (uint32_t y = y0; y <= y1; ++y)
+             for (uint32_t x = x0; x <= x1; ++x)
+             {
+@@ -1766,6 +2247,20 @@
+     return false;
+ }
+ 
++namespace
++{
++    // At most one retired host buffer per presenter. The active rectangle
++    // is overwritten, and the border is already zero for this display mode.
++    thread_local std::vector<uint8_t> sparePresentation;
++}
++
++void GSCpuBackend::RecyclePresentationBuffer(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++{
++    if (width == kHostFrameWidth && height == 224u &&
++        pixels.size() == kHostFrameWidth * kHostFrameHeight * 4u && sparePresentation.empty())
++        sparePresentation.swap(pixels);
++}
++
+ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
+                                        uint32_t width,
+                                        uint32_t height,
+@@ -1779,10 +2274,24 @@
+     if (!m_vram || m_vramSize == 0u)
+         return false;
+ 
+-    outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
++    if (width == kHostFrameWidth && height == 224u && outPixels.empty() &&
++        sparePresentation.size() == kHostFrameWidth * kHostFrameHeight * 4u)
++        outPixels.swap(sparePresentation);
++    else
++        outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
+     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
+     const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
++    if constexpr (std::endian::native == std::endian::little)
++    {
++        if (useLocalMemoryLayout && (frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24))
++        {
++            const uint32_t alphaMask = (preserveAlpha && frame.psm == GS_PSM_CT32) ? 0u : 0xFF000000u;
++            copySwizzled32BitDisplay(m_vram, basePtr, fbw, sourceOriginX, sourceOriginY,
++                                     width, height, alphaMask, outPixels.data());
++            return true;
++        }
++    }
+     const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
+     const uint32_t stride = fbw * 64u * bytesPerPixel;
+ 
+@@ -1846,16 +2355,68 @@
+ 
+ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
+ {
+-    // Snapshot local memory under the backend lock, then perform the expensive
+-    // display conversion without holding the producer-side raster lock.
++    const auto pmode = decodePmode(request.pmode);
++    const auto crt1 = decodeDisplayCircuit(pmode.enableCrt1, request.dispfb1, request.display1);
++    const auto crt2 = decodeDisplayCircuit(pmode.enableCrt2, request.dispfb2, request.display2);
++    if (!crt1.valid && !crt2.valid)
++        return {};
++
++    PresentationPages pages;
++    markCircuitSnapshot(pages, request, crt1);
++    markCircuitSnapshot(pages, request, crt2);
++    const auto &primary = crt1.valid ? crt1 : crt2;
++    if (matchesPreferredSource(request, primary.frame))
++        markPresentationPages(pages, request.preferredSource, {}, primary.width, primary.height, false);
++    if (pages.none())
++        return {};
++
++    // Keep a full-size address space for the swizzle, but copy only the pages
++    // that presentation may read. Conversion runs outside the raster lock.
+     thread_local std::vector<uint8_t> snapshot;
+-    SnapshotVram(snapshot);
+-    if (snapshot.empty())
+-        return {};
++    snapshot.resize(GSMem::MEMORY_SIZE);
++#if defined(PLATFORM_VITA)
++    const auto snapshotStarted = std::chrono::steady_clock::now();
++#endif
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (!m_vram)
++            return {};
++        for (size_t page = 0; page < kVramPageCount;)
++        {
++            if (!pages[page])
++            {
++                ++page;
++                continue;
++            }
++            const size_t first = page++;
++            while (page < kVramPageCount && pages[page])
++                ++page;
++            const size_t offset = first * GSMem::GS_PAGE_SIZE;
++            const size_t bytes = (page - first) * GSMem::GS_PAGE_SIZE;
++            std::memcpy(snapshot.data() + offset, m_vram + offset, bytes);
++        }
++    }
++#if defined(PLATFORM_VITA)
++    const auto snapshotUs = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - snapshotStarted).count();
++    vita_startup::gsSnapshotUs.fetch_add(static_cast<uint32_t>(snapshotUs), std::memory_order_relaxed);
++    const auto snapshotKib = pages.count() * (GSMem::GS_PAGE_SIZE / 1024u);
++    vita_startup::gsSnapshotKib.fetch_add(static_cast<uint32_t>(snapshotKib), std::memory_order_relaxed);
++#endif
+ 
+     thread_local GSCpuBackend snapshotBackend;
+-    snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
+-    return snapshotBackend.PresentFromLocalMemory(request);
++    if (snapshotBackend.m_vram != snapshot.data())
++        snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));
++#if defined(PLATFORM_VITA)
++    const auto convertStarted = std::chrono::steady_clock::now();
++#endif
++    auto frame = snapshotBackend.PresentFromLocalMemory(request);
++#if defined(PLATFORM_VITA)
++    const auto convertUs = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - convertStarted).count();
++    vita_startup::gsConvertUs.fetch_add(static_cast<uint32_t>(convertUs), std::memory_order_relaxed);
++#endif
++    return frame;
+ }
+ 
+ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)
+@@ -1865,17 +2426,10 @@
+     const GSSmode2State smode2 = decodeSMode2(request.smode2);
+     const bool fieldMode = smode2.interlaced && !smode2.frameMode;
+     const bool oddField = (request.vsyncTick & 1ull) != 0ull;
+-    const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
+-    const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
+-    const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
+-    const GSDisplayReadOrigin origin2 = decodeDisplayReadOrigin(request.dispfb2);
+-    uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
+-    decodeDisplaySize(request.display1, width1, height1);
+-    decodeDisplaySize(request.display2, width2, height2);
+-    const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
+-    const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
+-    if (!valid1 && !valid2)
+-        return result;
++    const auto circuit1 = decodeDisplayCircuit(pmode.enableCrt1, request.dispfb1, request.display1);
++    const auto circuit2 = decodeDisplayCircuit(pmode.enableCrt2, request.dispfb2, request.display2);
++    const auto &[displayFrame1, origin1, width1, height1, valid1] = circuit1;
++    const auto &[displayFrame2, origin2, width2, height2, valid2] = circuit2;
+ 
+     auto copySource = [&](const GSFrameReg &displayFrame,
+                           const GSDisplayReadOrigin &origin,
+@@ -1890,8 +2444,7 @@
+         selected = displayFrame;
+         pixels.clear();
+         usedPreferred = false;
+-        if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
+-            (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
++        if (allowPreferred && matchesPreferredSource(request, displayFrame) &&
+             CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, true, false, 0u, 0u))
+         {
+             selected = request.preferredSource;
+@@ -1903,8 +2456,7 @@
+         // Some titles display an all-black buffer at fbp 0 while rendering elsewhere; show another
+         // context frame then. PS2X_NO_BLACK_FALLBACK disables this (UFE3 renders a shadow target
+         // that must not be shown).
+-        static const bool noBlackFallback = std::getenv("PS2X_NO_BLACK_FALLBACK") != nullptr;
+-        if (!noBlackFallback && !usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
++        if (!usedPreferred && canUseBlackFallback(displayFrame) && !hasNonBlackPixel(pixels, width, height))
+         {
+             for (const GSFrameReg &candidate : request.contextFrames)
+             {
+@@ -1913,7 +2465,7 @@
+                 std::vector<uint8_t> candidatePixels;
+                 if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                     continue;
+-                if (countNonBlackPixels(candidatePixels, width, height) == 0u)
++                if (!hasNonBlackPixel(candidatePixels, width, height))
+                     continue;
+                 selected = candidate;
+                 pixels.swap(candidatePixels);
+@@ -1922,6 +2474,26 @@
+         }
+         return true;
+     };
++
++    // Equal display circuits read the same RGB at every location. Blending
++    // with that same RGB is the identity for every PMODE factor. Keep the
++    // normal dual-circuit selection policy and the final opaque alpha.
++    if (valid1 && valid2 && !pmode.slbg &&
++        request.dispfb1 == request.dispfb2 && request.display1 == request.display2)
++    {
++        GSFrameReg selected{};
++        if (copySource(displayFrame1, origin1, width1, height1, false, false,
++                       selected, result.pixels, result.usedPreferred))
++        {
++            result.width = width1;
++            result.height = height1;
++            result.displayFbp = displayFrame1.fbp;
++            result.sourceFbp = selected.fbp;
++            if (fieldMode)
++                applyFieldPresentation(result.pixels, width1, height1, oddField);
++            return result;
++        }
++    }
+ 
+     if (valid1 && valid2)
+     {
+@@ -1978,7 +2550,6 @@
+         return {};
+     if (fieldMode)
+         applyFieldPresentation(result.pixels, result.width, result.height, oddField);
+-    normalizePresentationAlpha(result.pixels, result.width, result.height);
+     result.displayFbp = displayFrame.fbp;
+     result.sourceFbp = selected.fbp;
+     return result;
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -574,6 +574,10 @@
+     const bool usedPreferred = frame.usedPreferred;
+     {
+         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
++        // Only recycle a fully retired buffer while readers are excluded.
++        if (m_hasHostPresentationFrame && hasFrame && width == m_hostPresentationWidth &&
++            height == m_hostPresentationHeight)
++            GSCpuBackend::RecyclePresentationBuffer(m_hostPresentationFrame, width, height);
+         m_hostPresentationFrame = std::move(frame.pixels);
+         m_hostPresentationWidth = width;
+         m_hostPresentationHeight = height;
+@@ -626,6 +630,11 @@
+     if (outWidth != 0u && outHeight != 0u)
+     {
+         const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
++        if (packedRowBytes == sourceRowBytes && outPixels.size() <= m_hostPresentationFrame.size())
++        {
++            std::memcpy(outPixels.data(), m_hostPresentationFrame.data(), outPixels.size());
++            return true;
++        }
+         for (uint32_t y = 0; y < outHeight; ++y)
+         {
+             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
+diff --git a/ps2xRuntime/src/lib/ipu/ipu_compat.h b/ps2xRuntime/src/lib/ipu/ipu_compat.h
+--- a/ps2xRuntime/src/lib/ipu/ipu_compat.h
++++ b/ps2xRuntime/src/lib/ipu/ipu_compat.h
+@@ -19,7 +19,11 @@
+ #include <algorithm>
+ #include <limits>
+ 
++#if defined(USE_SSE2NEON)
++#include "sse2neon.h"
++#else
+ #include <emmintrin.h>
++#endif
+ 
+ // ---------------------------------------------------------------------------
+ // Basic types (PCSX2 Common.h / Pcsx2Defs.h subset)
+@@ -206,7 +210,7 @@
+ // Multi-ISA machinery: compile the core once (x86-64 SSE2 / scalar).
+ // ---------------------------------------------------------------------------
+ 
+-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) || defined(USE_SSE2NEON)
+ #define ARCH_X86 1
+ #endif
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -1,3 +1,9 @@
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#include <atomic>
++#include <cerrno>
++#endif
++
+ #include "ps2_iop_host.h"
+ 
+ #include "ps2_runtime.h"
+@@ -309,8 +315,16 @@
+ #else
+     std::FILE *stream = std::fopen(hostPath.string().c_str(), "rb");
+ #endif
++#if defined(PLATFORM_VITA)
++    static std::atomic<bool> firstHostOpen{false};
++    static std::atomic<bool> firstHostError{false};
++#endif
+     if (!stream)
+     {
++#if defined(PLATFORM_VITA)
++        if (!firstHostError.exchange(true, std::memory_order_relaxed))
++            vita_startup::diagnosticResource("iop-open-error", path, static_cast<uint32_t>(errno));
++#endif
+         return 0u;
+     }
+ 
+@@ -318,9 +332,18 @@
+     const uint64_t size = std::filesystem::file_size(hostPath, error);
+     if (error)
+     {
++#if defined(PLATFORM_VITA)
++        if (!firstHostError.exchange(true, std::memory_order_relaxed))
++            vita_startup::diagnosticResource("iop-stat-error", path, static_cast<uint32_t>(error.value()));
++#endif
+         std::fclose(stream);
+         return 0u;
+     }
++#if defined(PLATFORM_VITA)
++    vita_startup::iopFilesOpened.fetch_add(1u, std::memory_order_relaxed);
++    if (!firstHostOpen.exchange(true, std::memory_order_relaxed))
++        vita_startup::diagnosticResource("iop-first-open", path, static_cast<uint32_t>(size));
++#endif
+ 
+     std::lock_guard<std::mutex> lock(m_hostFileMutex);
+     uint64_t handle = m_nextHostFileHandle++;
+@@ -352,6 +375,10 @@
+                                      size_t &bytesRead)
+ {
+     bytesRead = 0u;
++#if defined(PLATFORM_VITA)
++    if (size != 0u)
++        vita_startup::iopReadCalls.fetch_add(1u, std::memory_order_relaxed);
++#endif
+     if (!destination && size != 0u)
+     {
+         return false;
+@@ -378,6 +405,9 @@
+     bytesRead = size == 0u
+                     ? 0u
+                     : std::fread(destination, 1u, size, it->second.stream);
++#if defined(PLATFORM_VITA)
++    vita_startup::iopBytesRead.fetch_add(static_cast<uint32_t>(bytesRead), std::memory_order_relaxed);
++#endif
+     if (bytesRead < size && std::ferror(it->second.stream))
+     {
+         std::clearerr(it->second.stream);
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -225,13 +225,11 @@
+     constexpr uint32_t kEeTimerModeOvfe = 1u << 9;
+     constexpr uint32_t kEeTimerModeEquf = 1u << 10;
+     constexpr uint32_t kEeTimerModeOvff = 1u << 11;
+-    constexpr uint64_t kEeClockHz = 294912000ull;
+-    constexpr std::array<uint64_t, 4> kEeTimerClockHz = {
+-        147456000ull,
+-        9216000ull,
+-        576000ull,
+-        15734ull,
+-    };
++    constexpr uint32_t kEeClockHz = 294912000u;
++    constexpr std::array<uint32_t, 3> kEeTimerClockShift = {1u, 5u, 9u};
++    constexpr uint32_t kEeTimerHBlankHz = 15734u;
++    constexpr uint32_t kEeTimerHBlankShortStep =
++        (std::numeric_limits<uint32_t>::max() - (kEeClockHz - 1u)) / kEeTimerHBlankHz;
+ 
+     inline bool decodeEeTimerRegister(uint32_t address, size_t &timerIndex, uint32_t &offset)
+     {
+@@ -522,52 +520,74 @@
+             continue;
+         }
+ 
+-        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
+-        const uint64_t wholeSeconds = eeCycles / kEeClockHz;
+-        const uint64_t remainingCycles = eeCycles % kEeClockHz;
+-        const uint64_t scaled = remainingCycles * clockHz + timer.clockRemainder;
+-        const uint64_t ticks = wholeSeconds * clockHz + scaled / kEeClockHz;
+-        timer.clockRemainder = scaled % kEeClockHz;
++        const uint32_t clock = timer.mode & kEeTimerModeClksMask;
++        uint64_t ticks = 0u;
++        if (clock < kEeTimerClockShift.size())
++        {
++            // The divided clocks keep their phase in EE cycles.
++            // Split the step before adding the phase so a full-width step fits.
++            const uint32_t shift = kEeTimerClockShift[clock];
++            const uint64_t mask = (1ull << shift) - 1u;
++            const uint64_t phase = (eeCycles & mask) + timer.clockRemainder;
++            ticks = (eeCycles >> shift) + (phase >> shift);
++            timer.clockRemainder = phase & mask;
++        }
++        else if (eeCycles <= kEeTimerHBlankShortStep)
++        {
++            // Most checkpoints span less than one HBlank. Keep their phase
++            // in 32-bit arithmetic and divide only when a tick is due.
++            const uint32_t scaled = static_cast<uint32_t>(eeCycles) * kEeTimerHBlankHz +
++                                    static_cast<uint32_t>(timer.clockRemainder);
++            if (scaled < kEeClockHz)
++            {
++                timer.clockRemainder = scaled;
++                continue;
++            }
++            ticks = scaled / kEeClockHz;
++            timer.clockRemainder = scaled % kEeClockHz;
++        }
++        else
++        {
++            // HBlank is a fractional rate and keeps the scaled numerator.
++            // Writes that change clocks reset the phase before either path runs.
++            const uint64_t scaled = (eeCycles % kEeClockHz) * kEeTimerHBlankHz + timer.clockRemainder;
++            ticks = (eeCycles / kEeClockHz) * kEeTimerHBlankHz + scaled / kEeClockHz;
++            timer.clockRemainder = scaled % kEeClockHz;
++        }
+         if (ticks == 0u)
+         {
+             continue;
+         }
+ 
+         const uint32_t oldCount = timer.count & 0xFFFFu;
++        const uint32_t mode = timer.mode;
++        const bool zeroReturn = (mode & kEeTimerModeZret) != 0u;
++        const bool compareInterrupt = (mode & (kEeTimerModeCmpe | kEeTimerModeEquf)) == kEeTimerModeCmpe;
++        const bool overflowInterrupt = (mode & (kEeTimerModeOvfe | kEeTimerModeOvff)) == kEeTimerModeOvfe;
++        timer.count = static_cast<uint32_t>((oldCount + ticks) & 0xFFFFu);
++        if (!zeroReturn && !compareInterrupt && !overflowInterrupt)
++        {
++            continue;
++        }
++
+         const uint32_t compare = timer.compare & 0xFFFFu;
+         const uint64_t compareDistance = ticksUntilMatch(oldCount, compare);
+         const uint64_t overflowDistance = 0x10000ull - oldCount;
+-        const bool zeroReturn = (timer.mode & kEeTimerModeZret) != 0u;
+         const bool compareReached = ticks >= compareDistance;
+-        bool overflowReached = false;
+-
+-        if (zeroReturn)
+-        {
+-            overflowReached = ticks >= overflowDistance && overflowDistance <= compareDistance;
+-            if (compareReached)
+-            {
+-                const uint64_t remaining = ticks - compareDistance;
+-                timer.count = compare == 0u
+-                                  ? static_cast<uint32_t>(remaining & 0xFFFFu)
+-                                  : static_cast<uint32_t>(remaining % compare);
+-            }
+-            else
+-            {
+-                timer.count = static_cast<uint32_t>((oldCount + ticks) & 0xFFFFu);
+-            }
+-        }
+-        else
+-        {
+-            overflowReached = ticks >= overflowDistance;
+-            timer.count = static_cast<uint32_t>((oldCount + ticks) & 0xFFFFu);
+-        }
+-
+-        if (compareReached && (timer.mode & kEeTimerModeCmpe) != 0u && (timer.mode & kEeTimerModeEquf) == 0u)
++        if (zeroReturn && compareReached)
++        {
++            const uint64_t remaining = ticks - compareDistance;
++            timer.count = compare == 0u
++                              ? static_cast<uint32_t>(remaining & 0xFFFFu)
++                              : static_cast<uint32_t>(remaining % compare);
++        }
++
++        if (compareInterrupt && compareReached)
+         {
+             timer.mode |= kEeTimerModeEquf;
+             interruptMask |= 1u << index;
+         }
+-        if (overflowReached && (timer.mode & kEeTimerModeOvfe) != 0u && (timer.mode & kEeTimerModeOvff) == 0u)
++        if (overflowInterrupt && ticks >= overflowDistance && (!zeroReturn || overflowDistance <= compareDistance))
+         {
+             timer.mode |= kEeTimerModeOvff;
+             interruptMask |= 1u << index;
+@@ -610,9 +630,11 @@
+             continue;
+         }
+ 
+-        const uint64_t clockHz = kEeTimerClockHz[timer.mode & kEeTimerModeClksMask];
+-        const uint64_t numerator = eventTicks * kEeClockHz - timer.clockRemainder;
+-        const uint64_t cycles = (numerator + clockHz - 1u) / clockHz;
++        const uint32_t clock = timer.mode & kEeTimerModeClksMask;
++        const uint64_t cycles = clock < kEeTimerClockShift.size()
++                                    ? (eventTicks << kEeTimerClockShift[clock]) - timer.clockRemainder
++                                    : (eventTicks * kEeClockHz - timer.clockRemainder + kEeTimerHBlankHz - 1u) /
++                                          kEeTimerHBlankHz;
+         nearest = std::min(nearest, std::max<uint64_t>(1u, cycles));
+     }
+     return nearest;
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -2,6 +2,9 @@
+ #include "runtime/ps2_pad.h"
+ #include "ps2_host_backend.h"
+ #include <cstring>
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#endif
+ 
+ namespace
+ {
+@@ -26,7 +29,7 @@
+     constexpr uint16_t PAD_L2 = 0x0100u;
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++bool PSPadBackend::readState([[maybe_unused]] int port, [[maybe_unused]] int slot, uint8_t *data, size_t size)
+ {
+     if (!data || size < 32)
+         return false;
+@@ -133,6 +136,14 @@
+             clearBit(PAD_SELECT);
+     }
+ 
++#if defined(PLATFORM_VITA)
++    if (port == 0 && slot == 0)
++    {
++        if (vita_startup::nativeStartDown.load(std::memory_order_relaxed))
++            clearBit(PAD_START);
++        vita_startup::padBackendTrace.record((btns & PAD_START) == 0u);
++    }
++#endif
+     data[2] = static_cast<uint8_t>(btns & 0xFF);
+     data[3] = static_cast<uint8_t>(btns >> 8);
+     return true;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,3 +1,9 @@
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#include <psp2/ctrl.h>
++#include <psp2/power.h>
++#endif
++
+ #if defined(__linux__)
+ #include <sys/prctl.h>
+ #include <dlfcn.h>
+@@ -17,6 +23,9 @@
+ #include "Kernel/Stubs/Audio.h"
+ #include "Kernel/Stubs/GS.h"
+ #include "Kernel/Stubs/MPEG.h"
++#if defined(PLATFORM_VITA)
++#include "Kernel/Stubs/Pad.h"
++#endif
+ #include "ps2_host_backend.h"
+ #include "ps2_iop_host.h"
+ #include "ps2x/iop/iop_subsystem.h"
+@@ -382,7 +391,15 @@
+     }
+ }
+ 
+-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
++struct FrameUpload
++{
++    bool guest = false;
++    bool varied = false;
++    uint64_t tick = std::numeric_limits<uint64_t>::max();
++};
++
++static FrameUpload UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight,
++                               [[maybe_unused]] uint32_t &frameLatchUs)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+     static bool s_hasLatchedInitialFrame = false;
+@@ -392,14 +409,29 @@
+     static uint32_t s_lastWidth = 0u;
+     static uint32_t s_lastHeight = 0u;
+     static bool s_hasUploadedFrame = false;
++    static FrameUpload cachedUpload;
++#if defined(PLATFORM_VITA)
++    static bool variedPictureSubmitted = false;
++#endif
+     static std::vector<uint8_t> s_scratch;
+     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
++#if defined(PLATFORM_VITA)
++    const uint64_t currentTick = rt->memory().gs().vsyncTick.load(std::memory_order_acquire);
++#else
+     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
++#endif
+     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+     if (needsLatch)
+     {
++#if defined(PLATFORM_VITA)
++        const auto latchStarted = std::chrono::steady_clock::now();
++#endif
+         rt->gs().latchHostPresentationFrame();
++#if defined(PLATFORM_VITA)
++        frameLatchUs += static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
++            std::chrono::steady_clock::now() - latchStarted).count());
++#endif
+         s_lastPresentationTick = currentTick;
+         s_hasLatchedInitialFrame = true;
+     }
+@@ -407,10 +439,9 @@
+     {
+         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
+         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
+-        return;
+-    }
+-
+-    s_scratch.clear();
++        return cachedUpload;
++    }
++
+     uint32_t width = 0u;
+     uint32_t height = 0u;
+     uint32_t displayFbp = 0u;
+@@ -431,7 +462,8 @@
+         s_lastWidth = outWidth;
+         s_lastHeight = outHeight;
+         s_hasUploadedFrame = true;
+-        return;
++        cachedUpload = {};
++        return cachedUpload;
+     }
+ 
+     PS2_IF_AGRESSIVE_LOGS({
+@@ -453,21 +485,30 @@
+         }
+         ++s_uploadDebugCount;
+     });
++    const bool sameSize = cachedUpload.guest && width == s_lastWidth && height == s_lastHeight;
+     s_lastDisplayFbp = displayFbp;
+     s_lastSourceFbp = sourceFbp;
+     s_lastPreferred = usedPreferredDisplaySource;
+     s_lastWidth = width;
+     s_lastHeight = height;
+ 
+-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+-    if (!s_scratch.empty() && width != 0u && height != 0u)
+-    {
++    // The latch returns tightly packed RGBA. After a full upload all texels
++    // outside the active rectangle are zero, until the display mode changes.
++    if (sameSize && width == FB_WIDTH && height > 0u && height <= FB_HEIGHT &&
++        s_scratch.size() == static_cast<size_t>(width) * height * 4u)
++    {
++        const Rectangle active{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
++        UpdateTextureRec(tex, active, s_scratch.data());
++    }
++    else
++    {
++        std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+         const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
+         const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
+         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
+         const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
+-        for (uint32_t y = 0; y < copyHeight; ++y)
++        for (uint32_t y = 0; y < copyHeight && copyWidth != 0u; ++y)
+         {
+             const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
+             const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
+@@ -478,12 +519,28 @@
+             }
+             std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
+         }
+-    }
+-
+-    UpdateTexture(tex, s_uploadBuffer.data());
++        UpdateTexture(tex, s_uploadBuffer.data());
++    }
++
+     outWidth = width;
+     outHeight = height;
+     s_hasUploadedFrame = true;
++    cachedUpload = {!s_scratch.empty() && width != 0u && height != 0u, false, currentTick};
++#if defined(PLATFORM_VITA)
++    if (cachedUpload.guest && !variedPictureSubmitted && s_scratch.size() >= 4u)
++    {
++        for (size_t offset = 4; offset + 2 < s_scratch.size(); offset += 4 * 97)
++        {
++            if (std::memcmp(s_scratch.data(), s_scratch.data() + offset, 3u) != 0)
++            {
++                cachedUpload.varied = true;
++                variedPictureSubmitted = true;
++                break;
++            }
++        }
++    }
++#endif
++    return cachedUpload;
+ }
+ 
+ static uint32_t parseWatchField(const char *env, bool second)
+@@ -650,14 +707,23 @@
+ 
+ PS2Runtime::PS2Runtime()
+ {
++    std::cout << "[ctor] 1 enter" << std::flush;
++    std::cout << "[ctor] 2 iopHost begin" << std::flush;
+     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
++    std::cout << "[ctor] 2 iopHost ok" << std::flush;
++    std::cout << "[ctor] 3 iopSubsystem begin" << std::flush;
+     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
+-
++    std::cout << "[ctor] 3 iopSubsystem ok" << std::flush;
++
++    std::cout << "[ctor] 4 eeScheduler begin" << std::flush;
+     m_eeScheduler = std::make_unique<EeScheduler>(*this);
++    std::cout << "[ctor] 4 eeScheduler ok" << std::flush;
+ 
+     // Assign rather than memset: R5900Context's constructor zeroes itself and
+     // then applies the COP0 reset values, which a memset here would discard.
++    std::cout << "[ctor] 5 cpuContext begin" << std::flush;
+     m_cpuContext = R5900Context{};
++    std::cout << "[ctor] 5 cpuContext ok" << std::flush;
+ 
+     // R0 is always zero in MIPS
+     m_cpuContext.r[0] = _mm_set1_epi32(0);
+@@ -888,19 +954,41 @@
+ {
+     try
+     {
++#if defined(PLATFORM_VITA)
++        vita_startup::mark("[init] 1 memory begin\n");
++#endif
++        std::cout << "[init] 1 memory begin" << std::flush;
+         if (!m_memory.initialize())
+         {
+             std::cerr << "Failed to initialize PS2 memory" << std::endl;
+             return false;
+         }
+-
++#if defined(PLATFORM_VITA)
++        vita_startup::mark("[init] 1 memory ok\n");
++#endif
++        std::cout << "[init] 1 memory ok" << std::flush;
++
++#if defined(PLATFORM_VITA)
++        vita_startup::mark("[init] 2 syncCore begin\n");
++#endif
++        std::cout << "[init] 2 syncCore begin" << std::flush;
+         if (!syncCoreSubsystems())
+         {
+             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
+             return false;
+         }
+ #if defined(PLATFORM_VITA)
++        vita_startup::mark("[init] 2 syncCore ok\n");
++#endif
++        std::cout << "[init] 2 syncCore ok" << std::flush;
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("window-begin");
++        vita_startup::mark("[init] 3 InitWindow begin\n");
++        std::cout << "[init] 3 InitWindow begin" << std::flush;
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
++        vita_startup::diagnosticMarker("window-ready");
++        vita_startup::mark("[init] 3 InitWindow ok\n");
++        std::cout << "[init] 3 InitWindow ok" << std::flush;
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+@@ -908,6 +996,7 @@
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
+         SetTargetFPS(60);
++        std::cout << "[init] 4 SetTargetFPS ok" << std::flush;
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -2722,17 +2811,31 @@
+     // A blank image to use as a framebuffer
+     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+     Texture2D frameTex = LoadTextureFromImage(blank);
++#if defined(PLATFORM_VITA)
++    vita_startup::diagnosticMarker("run-texture", frameTex.id);
++#endif
+     UnloadImage(blank);
+ 
+     std::atomic<bool> gameThreadFinished{false};
+ 
++#if defined(PLATFORM_VITA)
++    ps2_stubs::setPadOverrideState(0xffffu, 0x80u, 0x80u, 0x80u, 0x80u);
++    vita_startup::diagnosticMarker("benchmark-iop-fast", vita_startup::benchmarkIopFastEnabled ? 1u : 0u);
++    const auto probeStarted = std::chrono::steady_clock::now();
++#endif
+     std::thread gameThread([&]()
+                            {
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("run-worker-start", static_cast<uint32_t>(sceKernelGetThreadId()));
++#endif
+         ThreadNaming::SetCurrentThreadName("GameThread");
+         try
+         {
+             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+             m_eeScheduler->run();
++#if defined(PLATFORM_VITA)
++            vita_startup::diagnosticMarker("run-scheduler-returned");
++#endif
+             uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
+             RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
+                       << " RA=0x" << static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[31], 0)) << std::dec << std::endl);
+@@ -2747,9 +2850,60 @@
+         }
+         gameThreadFinished.store(true, std::memory_order_release); });
+ 
++#if defined(PLATFORM_VITA)
++    uint32_t nextProgressSecond = 15u;
++    constexpr std::array<uint32_t, 4> benchmarkTicks{120u, 240u, 360u, 450u};
++    size_t nextBenchmarkTick = 0u;
++    uint32_t renderedFrames = 0u;
++    uint32_t guestPresents = 0u;
++    uint64_t lastGuestUpload = std::numeric_limits<uint64_t>::max();
++    bool benchmarkInput = true;
++    uint32_t idleInputPolls = 0u;
++    uint32_t frameUploadUs = 0u;
++    uint32_t framePresentUs = 0u;
++    uint64_t lastPresentedTick = std::numeric_limits<uint64_t>::max();
++    auto lastPresentation = probeStarted;
++    constexpr auto unchangedFrameInterval = std::chrono::milliseconds(100);
++    const bool captureFrames = std::getenv("PS2X_SHOT_DIR") != nullptr;
++    uint32_t controllerSamples = 0u;
++    uint32_t controllerErrors = 0u;
++    uint32_t startPresses = 0u;
++    uint32_t startReleases = 0u;
++    bool previousStart = false;
++    vita_startup::nativeStartDown.store(false, std::memory_order_relaxed);
++    vita_startup::diagnosticMarker("arm-clock-mhz", static_cast<uint32_t>(scePowerGetArmClockFrequency()));
++    bool firstSwap = true;
++    bool firstGuestFrame = true;
++    bool firstVariedFrame = true;
++#endif
++    uint32_t frameLatchUs = 0u;
+     uint64_t tick = 0;
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
++#if defined(PLATFORM_VITA)
++        SceCtrlData controller{};
++        const int controllerResult = sceCtrlPeekBufferPositive(0, &controller, 1);
++        if (controllerResult > 0)
++        {
++            ++controllerSamples;
++            const bool start = (controller.buttons & SCE_CTRL_START) != 0u;
++            if (start != previousStart)
++            {
++                if (start)
++                    ++startPresses;
++                else
++                    ++startReleases;
++                previousStart = start;
++                vita_startup::nativeStartDown.store(start, std::memory_order_relaxed);
++            }
++        }
++        else
++        {
++            ++controllerErrors;
++            previousStart = false;
++            vita_startup::nativeStartDown.store(false, std::memory_order_relaxed);
++        }
++#endif
+         PS2_IF_AGRESSIVE_LOGS({
+             tick++;
+             if ((tick % 120) == 0)
+@@ -2782,34 +2936,158 @@
+ 
+             }
+         });
+-        uint32_t presentWidth = FB_WIDTH;
+-        uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
+-
+-        BeginDrawing();
+-        ClearBackground(BLACK);
+-        const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+-        const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+-        const float screenWidth = static_cast<float>(GetScreenWidth());
+-        const float screenHeight = static_cast<float>(GetScreenHeight());
+-        // A 224/256-line display (interlaced field rendering) covers the whole TV picture:
+-        // show it at twice its height instead of letterboxing it.
+-        const float aspectHeight = (presentHeight <= 256u && presentWidth >= 512u) ? srcHeight * 2.0f : srcHeight;
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / aspectHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = aspectHeight * scale;
+-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+-        const Rectangle dstRect{
+-            (screenWidth - dstWidth) * 0.5f,
+-            (screenHeight - dstHeight) * 0.5f,
+-            dstWidth,
+-            dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+-        if (m_debugUiInitialized && m_debugUiDrawCallback)
+-        {
+-            m_debugUiDrawCallback(*this, m_debugUiUserData);
+-        }
+-        EndDrawing();
++#if defined(PLATFORM_VITA)
++        const uint64_t guestTick = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
++        if (benchmarkInput && guestTick >= 460u)
++        {
++            ps2_stubs::clearPadOverrideState();
++            benchmarkInput = false;
++            vita_startup::diagnosticMarker("manual-pad-vsync", static_cast<uint32_t>(guestTick));
++        }
++        while (nextBenchmarkTick < benchmarkTicks.size() && guestTick >= benchmarkTicks[nextBenchmarkTick])
++        {
++            char metric[32];
++            std::snprintf(metric, sizeof(metric), "benchmark-vsync-%u-ms",
++                          static_cast<unsigned>(benchmarkTicks[nextBenchmarkTick]));
++            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::steady_clock::now() - probeStarted).count();
++            vita_startup::diagnosticMarker(metric, static_cast<uint32_t>(elapsedMs));
++            ++nextBenchmarkTick;
++        }
++        const bool presentFrame = captureFrames || m_debugUiInitialized || guestTick != lastPresentedTick ||
++                                  std::chrono::steady_clock::now() - lastPresentation >= unchangedFrameInterval;
++#else
++        constexpr bool presentFrame = true;
++#endif
++        if (presentFrame)
++        {
++#if defined(PLATFORM_VITA)
++            const auto uploadStarted = std::chrono::steady_clock::now();
++#endif
++            uint32_t presentWidth = FB_WIDTH;
++            uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
++            [[maybe_unused]] const auto uploaded = UploadFrame(frameTex, this, presentWidth, presentHeight, frameLatchUs);
++#if defined(PLATFORM_VITA)
++            const auto drawingStarted = std::chrono::steady_clock::now();
++            frameUploadUs += static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
++                drawingStarted - uploadStarted).count());
++#endif
++
++            BeginDrawing();
++            ClearBackground(BLACK);
++            const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
++            const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
++            const float screenWidth = static_cast<float>(GetScreenWidth());
++            const float screenHeight = static_cast<float>(GetScreenHeight());
++            // Double the height of interlaced display fields to preserve the picture aspect.
++            const float aspectHeight = (presentHeight <= 256u && presentWidth >= 512u) ? srcHeight * 2.0f : srcHeight;
++            const float scale = std::min(screenWidth / srcWidth, screenHeight / aspectHeight);
++            const float dstWidth = srcWidth * scale;
++            const float dstHeight = aspectHeight * scale;
++            const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
++            const Rectangle dstRect{
++                (screenWidth - dstWidth) * 0.5f,
++                (screenHeight - dstHeight) * 0.5f,
++                dstWidth,
++                dstHeight};
++            DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++            if (m_debugUiInitialized && m_debugUiDrawCallback)
++            {
++                m_debugUiDrawCallback(*this, m_debugUiUserData);
++            }
++            EndDrawing();
++#if defined(PLATFORM_VITA)
++            lastPresentedTick = uploaded.guest ? uploaded.tick : guestTick;
++            if (uploaded.guest && uploaded.tick != lastGuestUpload)
++            {
++                lastGuestUpload = uploaded.tick;
++                ++guestPresents;
++            }
++            lastPresentation = std::chrono::steady_clock::now();
++            framePresentUs += static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
++                lastPresentation - drawingStarted).count());
++            if (firstSwap)
++            {
++                firstSwap = false;
++                vita_startup::diagnosticMarker("first-window-present");
++            }
++            const uint32_t frameSize = (presentWidth << 16) | (presentHeight & 0xffffu);
++            if (firstGuestFrame && uploaded.guest)
++            {
++                firstGuestFrame = false;
++                vita_startup::diagnosticMarker("first-guest-frame", frameSize);
++            }
++            if (firstVariedFrame && uploaded.varied)
++            {
++                firstVariedFrame = false;
++                vita_startup::diagnosticMarker("first-varied-guest-frame", frameSize);
++            }
++            ++renderedFrames;
++#endif
++        }
++#if defined(PLATFORM_VITA)
++        else
++        {
++            // EndDrawing normally pumps SDL input and window events.
++            PollInputEvents();
++            ++idleInputPolls;
++            sceKernelDelayThread(16000u);
++        }
++        const auto elapsed = std::chrono::steady_clock::now() - probeStarted;
++        const auto second = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
++        if (second >= nextProgressSecond)
++        {
++            const auto sample = [second](const char *metric, uint32_t value)
++            {
++                vita_startup::diagnosticProgress(second, metric, value);
++            };
++            sample("frames", renderedFrames);
++            sample("guest-presents", guestPresents);
++            sample("window-idle-polls", idleInputPolls);
++            sample("frame-upload-us", frameUploadUs);
++            sample("frame-latch-us", frameLatchUs);
++            sample("gs-snapshot-us", vita_startup::gsSnapshotUs.load(std::memory_order_relaxed));
++            sample("gs-snapshot-kib", vita_startup::gsSnapshotKib.load(std::memory_order_relaxed));
++            sample("gs-convert-us", vita_startup::gsConvertUs.load(std::memory_order_relaxed));
++            sample("frame-present-us", framePresentUs);
++            sample("vsync", static_cast<uint32_t>(m_memory.gs().vsyncTick.load(std::memory_order_acquire)));
++            sample("scene", vita_startup::guestScene.load(std::memory_order_relaxed));
++            sample("pc", m_debugPc.load(std::memory_order_relaxed));
++            const auto ee = m_eeScheduler->snapshot();
++            sample("ee-kcycles", static_cast<uint32_t>(ee.eeCycle / 1000u));
++            sample("ee-work-passes", vita_startup::schedulerWorkPasses.load(std::memory_order_relaxed));
++            sample("ee-idle-us", vita_startup::eeIdleUs.load(std::memory_order_relaxed));
++            sample("ee-polls-merged", vita_startup::eeIdlePollsMerged.load(std::memory_order_relaxed));
++            sample("ee-profile-samples", vita_startup::eeProfileSamples.load(std::memory_order_relaxed));
++            sample("ee-clock-us", vita_startup::eeClockSampleUs.load(std::memory_order_relaxed));
++            sample("ee-timer-us", vita_startup::eeTimerSampleUs.load(std::memory_order_relaxed));
++            sample("ee-iop-us", vita_startup::eeIopSampleUs.load(std::memory_order_relaxed));
++            sample("iop-idle-fast-steps", vita_startup::iopIdleFastSteps.load(std::memory_order_relaxed));
++            sample("arm-mhz", static_cast<uint32_t>(scePowerGetArmClockFrequency()));
++            sample("pad-samples", controllerSamples);
++            sample("pad-errors", controllerErrors);
++            sample("pad-host-press", startPresses);
++            sample("pad-host-release", startReleases);
++            sample("pad-backend-reads", vita_startup::padBackendTrace.reads.load(std::memory_order_relaxed));
++            sample("pad-backend-start", vita_startup::padBackendTrace.startDownReads.load(std::memory_order_relaxed));
++            sample("pad-guest-reads", vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed));
++            sample("pad-guest-start", vita_startup::padGuestTrace.startDownReads.load(std::memory_order_relaxed));
++            sample("iop-open", vita_startup::iopFilesOpened.load(std::memory_order_relaxed));
++            sample("iop-read", vita_startup::iopReadCalls.load(std::memory_order_relaxed));
++            sample("iop-bytes", vita_startup::iopBytesRead.load(std::memory_order_relaxed));
++            sample("disc-bytes", vita_startup::discVfsBytesRead.load(std::memory_order_relaxed));
++            sample("mc-commands", vita_startup::memoryCardCommands.load(std::memory_order_relaxed));
++            sample("mc-sync", vita_startup::memoryCardSyncCalls.load(std::memory_order_relaxed));
++            sample("mc-command", vita_startup::lastMemoryCardCommand.load(std::memory_order_relaxed));
++            sample("mc-result", vita_startup::lastMemoryCardResult.load(std::memory_order_relaxed));
++            nextProgressSecond = (second / 30u + 1u) * 30u;
++        }
++        if (second >= vita_startup::bootTraceSeconds)
++        {
++            vita_startup::diagnosticMarker("trace-time-complete", second);
++            requestStop();
++        }
++#endif
+ 
+         // PS2X_SHOT_DIR=<dir>: save this window's own framebuffer every PS2X_SHOT_EVERY frames (default 120).
+         {
+@@ -2898,8 +3176,14 @@
+     if (gameThread.joinable())
+     {
+         gameThread.join();
+-    }
+-
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("run-worker-joined");
++#endif
++    }
++
++#if defined(PLATFORM_VITA)
++    ps2_stubs::clearPadOverrideState();
++#endif
+     if (m_debugUiInitialized && m_debugUiShutdownCallback)
+     {
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+diff --git a/ps2xRuntime/src/lib/ps2_vfs.cpp b/ps2xRuntime/src/lib/ps2_vfs.cpp
+--- a/ps2xRuntime/src/lib/ps2_vfs.cpp
++++ b/ps2xRuntime/src/lib/ps2_vfs.cpp
+@@ -1,3 +1,9 @@
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#include <atomic>
++#include <cerrno>
++#endif
++
+ #include "runtime/ps2_vfs.h"
+ 
+ #include "runtime/ps2_memory.h"
+@@ -160,6 +166,16 @@
+     if (!parsed)
+         return -1;
+ 
++#if defined(PLATFORM_VITA)
++    const bool isDisc = parsed.device == ps2x::iop::Ps2PathDevice::Cdrom;
++    static std::atomic<bool> firstDiscFailure{false};
++    static std::atomic<bool> firstDiscOpen{false};
++    const auto recordDiscFailure = [&](std::string_view phase, uint32_t status)
++    {
++        if (isDisc && !firstDiscFailure.exchange(true, std::memory_order_relaxed))
++            vita_startup::diagnosticResource(phase, parsed.path, status);
++    };
++#endif
+     std::unique_ptr<IPS2OpenFile> file;
+     if (parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
+     {
+@@ -175,12 +191,20 @@
+     {
+         std::filesystem::path hostPath;
+         if (!resolveHostPath(path, mounts, hostPath))
+-            return -1;
++        {
++#if defined(PLATFORM_VITA)
++            recordDiscFailure("cd-resolve-error", 0);
++#endif
++            return -1;
++        }
+ 
+         std::error_code existsError;
+         const bool exists = std::filesystem::exists(hostPath, existsError);
+         if (existsError || (exists && (flags & (PS2_FIO_O_CREAT | PS2_FIO_O_EXCL)) == (PS2_FIO_O_CREAT | PS2_FIO_O_EXCL)))
+         {
++#if defined(PLATFORM_VITA)
++            recordDiscFailure("cd-stat-error", static_cast<uint32_t>(existsError.value()));
++#endif
+             return -1;
+         }
+ 
+@@ -193,7 +217,16 @@
+             stream = std::fopen(hostPath.string().c_str(), "w+b");
+         }
+         if (!stream)
+-            return -1;
++        {
++#if defined(PLATFORM_VITA)
++            recordDiscFailure("cd-open-error", static_cast<uint32_t>(errno));
++#endif
++            return -1;
++        }
++#if defined(PLATFORM_VITA)
++        if (isDisc && !firstDiscOpen.exchange(true, std::memory_order_relaxed))
++            vita_startup::diagnosticResource("cd-first-open", parsed.path);
++#endif
+         file = std::make_unique<HostOpenFile>(stream);
+     }
+ 
+@@ -215,7 +248,20 @@
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+     const auto found = m_descriptors.find(descriptor);
+-    return found == m_descriptors.end() ? -1 : found->second.file->read(destination, size);
++    if (found == m_descriptors.end())
++        return -1;
++    const int64_t bytes = found->second.file->read(destination, size);
++#if defined(PLATFORM_VITA)
++    static std::atomic<bool> firstDiscRead{false};
++    const std::string_view device = found->second.device;
++    if (bytes > 0 && device.starts_with("cdrom"))
++    {
++        vita_startup::discVfsBytesRead.fetch_add(static_cast<uint32_t>(bytes), std::memory_order_relaxed);
++        if (!firstDiscRead.exchange(true, std::memory_order_relaxed))
++            vita_startup::diagnosticResource("cd-first-read", found->second.path, static_cast<uint32_t>(bytes));
++    }
++#endif
++    return bytes;
+ }
+ 
+ int64_t PS2Vfs::write(int32_t descriptor, const void *source, size_t size)
+diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
+--- a/ps2xRuntime/src/main.cpp
++++ b/ps2xRuntime/src/main.cpp
+@@ -1,4 +1,22 @@
+ #include "ps2_runtime.h"
++
++#if defined(PLATFORM_VITA)
++#include "vita_startup_trace.h"
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#define VTRACE(...) do { \
++    char text[512]; \
++    const int length = std::snprintf(text, sizeof(text), __VA_ARGS__); \
++    if (length > 0) { \
++        const auto count = static_cast<size_t>(length); \
++        vita_startup::writeRecord(text, count < sizeof(text) ? count : sizeof(text) - 1); \
++        std::cout << text << std::flush; \
++    } \
++} while (0)
++#else
++#define VTRACE(...) std::fprintf(stderr, __VA_ARGS__)
++#endif
+ #include "games_database.h"
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+ #include "ps2_debug_panel.h"
+@@ -14,6 +32,10 @@
+ #include <exception>
+ #include <algorithm>
+ #include <cstdlib>
++#include <thread>
++#include <mutex>
++#include <cerrno>
++#include <new>
+ 
+ #if defined(__ANDROID__)
+ #include <android/log.h>
+@@ -164,8 +186,96 @@
+     }
+ }
+ 
++#if defined(PLATFORM_VITA)
++namespace
++{
++    bool vitaPreinitReached = false;
++
++    // The desktop runner searches upwards from the disc directory. On Vita
++    // the per-install module images are in the application mount instead.
++    void configureErxPath()
++    {
++        for (const char *dir : {"app0:erx/out", "app0:/erx/out"})
++        {
++            const auto probe = std::filesystem::path(dir) / "MISN_7.bin";
++            std::ifstream file(probe, std::ios::binary | std::ios::ate);
++            if (file && file.tellg() == std::streampos(0x11e0) &&
++                setenv("PS2X_ERX_DIR", dir, 1) == 0)
++            {
++                vita_startup::diagnosticMarker("erx-probe-bytes", 0x11e0u);
++                return;
++            }
++        }
++        vita_startup::diagnosticMarker("erx-probe-failed");
++    }
++
++    void probeResourceFiles(const std::filesystem::path &directory)
++    {
++        static constexpr const char *files[] = {
++            "SYSTEM.CNF", "SLPS_254.41", "FILE1.BIN", "FILE2.BIN",
++            "FILE3.BIN", "FILE4.BIN", "IOPRP300.IMG", "SOUNDMAN.IRX"
++        };
++        for (const char *name : files)
++        {
++            const std::string path = (directory / name).string();
++            SceIoStat stat{};
++            const auto statResult = sceIoGetstat(path.c_str(), &stat);
++            if (statResult < 0)
++            {
++                vita_startup::diagnosticResource("resource-stat-error", name, static_cast<uint32_t>(statResult));
++                continue;
++            }
++            const auto fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
++            if (fd < 0)
++            {
++                vita_startup::diagnosticResource("resource-open-error", name, static_cast<uint32_t>(fd));
++                continue;
++            }
++            uint8_t byte = 0;
++            const auto readResult = sceIoRead(fd, &byte, sizeof(byte));
++            sceIoClose(fd);
++            if (readResult == sizeof(byte))
++                vita_startup::diagnosticResource("resource-readable", name, static_cast<uint32_t>(stat.st_size));
++            else
++                vita_startup::diagnosticResource("resource-read-error", name, static_cast<uint32_t>(readResult));
++        }
++    }
++
++    void recordVitaPreinit()
++    {
++        vitaPreinitReached = true;
++        vita_startup::resetLog();
++        vita_startup::diagnosticMarker("preinit");
++        vita_startup::mark("[startup96] preinit reached\n");
++    }
++
++    __attribute__((used, section(".preinit_array")))
++    void (*const vitaPreinitHook)() = recordVitaPreinit;
++}
++extern "C" unsigned int _newlib_heap_size_user;
++#endif
++
+ int main(int argc, char *argv[])
+ {
++#if defined(PLATFORM_VITA)
++    if (!vitaPreinitReached)
++        vita_startup::resetLog();
++    vita_startup::diagnosticMarker("main");
++    vita_startup::diagnosticMarker("trace-duration-seconds", vita_startup::bootTraceSeconds);
++    vita_startup::mark("[startup96] main reached\n");
++    vita_startup::number("configured_newlib_heap_mib", _newlib_heap_size_user / (1024u * 1024u));
++    vita_startup::checkMemoryBudget();
++    const bool heapOk = vita_startup::checkMalloc();
++    const bool mutexOk = vita_startup::checkStaticMutex();
++    if (!heapOk || !mutexOk)
++    {
++        vita_startup::diagnosticMarker("resources-failed");
++        vita_startup::mark("[startup96] startup resources unavailable\n");
++        return 2;
++    }
++    vita_startup::diagnosticMarker("resources-ready");
++    vita_startup::mark("[startup96] memory and mutex ready\n");
++#endif
+ #if defined(__ANDROID__)
+     redirectStdioToLogcat();
+ #endif
+@@ -173,10 +283,23 @@
+ 
+     try
+     {
++        VTRACE("[boot] main entered\n");
++        VTRACE("[trace] 1 getExecutablePath: begin\n");
+         std::filesystem::path pathObj = getExecutablePath(argc, argv);
+-
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("resource-preflight-begin");
++        configureErxPath();
++        probeResourceFiles(pathObj.parent_path());
++        vita_startup::diagnosticMarker("resource-preflight-done");
++#endif
++        VTRACE("[trace] 1 getExecutablePath: ok\n");
++
++        VTRACE("[trace] 2 path.string: begin\n");
+         std::string filePathStr = pathObj.string();
++        VTRACE("[trace] 2 path.string: ok [%s]\n", filePathStr.c_str());
++        VTRACE("[trace] 3 path.filename: begin\n");
+         std::string elfName = pathObj.filename().string();
++        VTRACE("[trace] 3 path.filename: ok [%s]\n", elfName.c_str());
+         std::string normalizedId = normalizeGameId(elfName);
+ 
+         std::string windowTitle = "PS2-Recomp | ";
+@@ -193,7 +316,13 @@
+             windowTitle += elfName;
+         }
+ 
+-        PS2Runtime runtime;
++        VTRACE("[trace] 4 PS2Runtime ctor: begin\n");
++        auto runtimeStorage = std::make_unique<PS2Runtime>();
++        PS2Runtime &runtime = *runtimeStorage;
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("runtime-ready");
++#endif
++        VTRACE("[trace] 4 PS2Runtime ctor: ok\n");
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+         // This hook is to prevent leak rlimgui deps to recompiler etc
+         PS2DebugPanel debugPanel;
+@@ -214,19 +343,42 @@
+             },
+             &debugPanel);
+ #endif
+-        if (!runtime.initialize(windowTitle.c_str()))
++        VTRACE("[trace] 5 initialize: begin\n");
++        const bool initOk = runtime.initialize(windowTitle.c_str());
++        VTRACE("[trace] 5 initialize: %s\n", (initOk ? "ok" : "FAILED"));
++        if (!initOk)
+         {
+             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
+             return 1;
+         }
+ 
+-        if (!runtime.loadELF(filePathStr))
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("elf-begin");
++#endif
++        VTRACE("[trace] 6 loadELF: begin [%s]\n", filePathStr.c_str());
++        const bool elfOk = runtime.loadELF(filePathStr);
++#if defined(PLATFORM_VITA)
++        if (elfOk)
++            vita_startup::diagnosticMarker("elf-ready");
++        else
++            vita_startup::diagnosticMarker("elf-failed");
++#endif
++        VTRACE("[trace] 6 loadELF: %s\n", (elfOk ? "ok" : "FAILED"));
++        if (!elfOk)
+         {
+             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
+             return 1;
+         }
+ 
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("run-begin");
++#endif
++        VTRACE("[startup96] runtime.run begin\n");
+         runtime.run();
++        VTRACE("[startup96] runtime.run returned\n");
++#if defined(PLATFORM_VITA)
++        vita_startup::diagnosticMarker("run-returned");
++#endif
+ 
+ #ifdef _DEBUG
+         ps2_log::print_saved_location();
+@@ -234,6 +386,10 @@
+         std::cout.flush();
+         std::cerr.flush();
+         std::_Exit(0);
++    }
++    catch (const std::system_error &e)
++    {
++        VTRACE("[fatal] system_error code=%d category=%s what=%s\n", e.code().value(), e.code().category().name(), e.what());
+     }
+     catch (const std::exception &e)
+     {
+diff --git a/ps2xRuntime/src/vita_startup_trace.h b/ps2xRuntime/src/vita_startup_trace.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/src/vita_startup_trace.h
+@@ -0,0 +1,255 @@
++#pragma once
++
++#if defined(PLATFORM_VITA)
++#include <psp2/io/dirent.h>
++#include <psp2/io/fcntl.h>
++#include <psp2/io/stat.h>
++#include <psp2/kernel/sysmem.h>
++#include <psp2/kernel/threadmgr.h>
++
++#include <atomic>
++#include <cerrno>
++#include <cstdio>
++#include <cstdint>
++#include <string_view>
++#include <cstdlib>
++#include <pthread.h>
++#include <unistd.h>
++
++namespace vita_startup
++{
++constexpr char logDirectory[] = "ux0:data/" "UFDR00001";
++constexpr char logPath[] = "ux0:data/" "UFDR00001" "/boot.log";
++
++
++constexpr char markerPrefix[] = "ux0:data/UFDR00001/r618-";
++inline char markerDirectory[sizeof(markerPrefix) + 2] = {};
++inline bool firstIoRecorded = false;
++inline constexpr uint32_t bootTraceSeconds = 360u;
++inline constexpr char benchmarkPadScript[] = "start@260-279,start@360-379,start@440-459";
++inline constexpr bool benchmarkIopFastEnabled = true;
++inline std::atomic<uint32_t> guestScene{0xffffffffu};
++inline std::atomic<uint32_t> iopFilesOpened{0u};
++inline std::atomic<uint32_t> iopReadCalls{0u};
++inline std::atomic<uint32_t> iopBytesRead{0u};
++inline std::atomic<uint32_t> discVfsBytesRead{0u};
++inline std::atomic<uint32_t> memoryCardCommands{0u};
++inline std::atomic<uint32_t> memoryCardSyncCalls{0u};
++inline std::atomic<uint32_t> lastMemoryCardCommand{0u};
++inline std::atomic<uint32_t> lastMemoryCardResult{0u};
++inline std::atomic<uint32_t> schedulerWorkPasses{0u};
++inline std::atomic<uint32_t> eeIdleUs{0u};
++inline std::atomic<uint32_t> gsSnapshotUs{0u};
++inline std::atomic<uint32_t> gsSnapshotKib{0u};
++inline std::atomic<uint32_t> gsConvertUs{0u};
++inline std::atomic<uint32_t> iopIdleFastSteps{0u};
++inline std::atomic<uint32_t> eeIdlePollsMerged{0u};
++inline std::atomic<uint32_t> eeProfileSamples{0u};
++inline std::atomic<uint32_t> eeClockSampleUs{0u};
++inline std::atomic<uint32_t> eeTimerSampleUs{0u};
++inline std::atomic<uint32_t> eeIopSampleUs{0u};
++inline std::atomic<bool> nativeStartDown{false};
++
++struct PadTrace
++{
++    std::atomic<uint32_t> reads{0u};
++    std::atomic<uint32_t> startDownReads{0u};
++
++    void record(bool startDown) noexcept
++    {
++        reads.fetch_add(1u, std::memory_order_relaxed);
++        if (startDown)
++            startDownReads.fetch_add(1u, std::memory_order_relaxed);
++    }
++};
++
++inline PadTrace padBackendTrace;
++inline PadTrace padGuestTrace;
++
++inline void beginMarkerRun()
++{
++    constexpr char hex[] = "0123456789abcdef";
++    constexpr size_t suffix = sizeof(markerPrefix) - 1;
++    for (size_t i = 0; i < suffix; ++i)
++        markerDirectory[i] = markerPrefix[i];
++
++    for (unsigned run = 0; run < 256; ++run)
++    {
++        markerDirectory[suffix] = hex[run >> 4];
++        markerDirectory[suffix + 1] = hex[run & 0xf];
++        if (sceIoMkdir(markerDirectory, 0777) >= 0)
++            return;
++
++        // Try another name only when this one is already a directory.
++        const auto dir = sceIoDopen(markerDirectory);
++        if (dir < 0)
++            break;
++        sceIoDclose(dir);
++    }
++    markerDirectory[0] = '\0';
++}
++
++inline void diagnosticMarker(const char *key, uint32_t value = 0)
++{
++    if (!markerDirectory[0])
++        return;
++
++    constexpr char hex[] = "0123456789abcdef";
++    char path[sizeof(markerDirectory) + 80 + 10];
++    size_t at = 0;
++    while (markerDirectory[at])
++    {
++        path[at] = markerDirectory[at];
++        ++at;
++    }
++    path[at++] = '/';
++    for (size_t i = 0; i < 80 && key[i]; ++i)
++        path[at++] = key[i];
++    path[at++] = '-';
++    for (int shift = 28; shift >= 0; shift -= 4)
++        path[at++] = hex[(value >> shift) & 0xf];
++    path[at] = '\0';
++    sceIoMkdir(path, 0777);
++}
++
++inline void diagnosticProgress(uint32_t seconds, const char *metric, uint32_t value)
++{
++    char key[48];
++    const int size = std::snprintf(key, sizeof(key), "at%03us-%s", static_cast<unsigned>(seconds), metric);
++    if (size > 0 && static_cast<size_t>(size) < sizeof(key))
++        diagnosticMarker(key, value);
++}
++
++inline void diagnosticResource(std::string_view phase, std::string_view file, uint32_t value = 0)
++{
++    const auto separator = file.find_last_of("/\\\\:");
++    if (separator != std::string_view::npos)
++        file.remove_prefix(separator + 1);
++    char label[81];
++    size_t at = 0;
++    for (char ch : phase)
++    {
++        if (at == sizeof(label) - 2)
++            break;
++        label[at++] = ch;
++    }
++    label[at++] = '-';
++    for (char ch : file)
++    {
++        if (at == sizeof(label) - 1)
++            break;
++        const bool safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
++            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
++        label[at++] = safe ? ch : '_';
++    }
++    label[at] = '\0';
++    diagnosticMarker(label, value);
++}
++
++inline bool writeRecord(const char *data, size_t length)
++{
++    const bool recordIo = !firstIoRecorded;
++    firstIoRecorded = true;
++    const auto fd = sceIoOpen(logPath, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0600);
++    if (recordIo)
++        diagnosticMarker("open", static_cast<uint32_t>(fd));
++    if (fd < 0)
++        return false;
++
++    bool firstWrite = recordIo;
++    while (length)
++    {
++        const auto count = sceIoWrite(fd, data, length);
++        if (firstWrite)
++        {
++            diagnosticMarker("write", static_cast<uint32_t>(count));
++            firstWrite = false;
++        }
++        if (count <= 0)
++            break;
++        data += count;
++        length -= count;
++    }
++    const auto status = sceIoClose(fd);
++    if (recordIo)
++        diagnosticMarker("close", static_cast<uint32_t>(status));
++    return status >= 0 && length == 0;
++}
++
++template <size_t N>
++bool mark(const char (&line)[N])
++{
++    return writeRecord(line, N - 1);
++}
++
++template <size_t N>
++void number(const char (&key)[N], uint32_t value)
++{
++    constexpr char hex[] = "0123456789abcdef";
++    char line[N + 11];
++    for (size_t i = 0; i < N - 1; ++i)
++        line[i] = key[i];
++    size_t at = N - 1;
++    line[at++] = '=';
++    line[at++] = '0';
++    line[at++] = 'x';
++    for (int shift = 28; shift >= 0; shift -= 4)
++        line[at++] = hex[(value >> shift) & 0xf];
++    line[at++] = '\n';
++    writeRecord(line, at);
++}
++
++inline void resetLog()
++{
++    sceIoMkdir(logDirectory, 0777);
++    sceIoRemove(logPath);
++    beginMarkerRun();
++}
++
++inline void checkMemoryBudget()
++{
++    SceKernelFreeMemorySizeInfo info{};
++    info.size = sizeof(info);
++    const int result = sceKernelGetFreeMemorySize(&info);
++    number("free_memory_result", result);
++    if (result == 0)
++        number("free_user_bytes", info.size_user);
++}
++
++inline bool checkMalloc()
++{
++    mark("sbrk(0) begin\n");
++    errno = 0;
++    const void *heapBreak = sbrk(0);
++    const int sbrkError = errno;
++    number("heap_break", reinterpret_cast<uintptr_t>(heapBreak));
++    number("sbrk_errno", sbrkError);
++
++    mark("malloc(128) begin\n");
++    errno = 0;
++    void *block = std::malloc(128);
++    const int mallocError = errno;
++    number("malloc_address", reinterpret_cast<uintptr_t>(block));
++    number("malloc_errno", mallocError);
++    if (!block)
++        return false;
++
++    std::free(block);
++    return true;
++}
++
++inline bool checkStaticMutex()
++{
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    mark("pthread_mutex_lock begin\n");
++    const int locked = pthread_mutex_lock(&mutex);
++    number("pthread_mutex_lock_result", locked);
++    if (locked != 0)
++        return false;
++    const int unlocked = pthread_mutex_unlock(&mutex);
++    number("pthread_mutex_unlock_result", unlocked);
++    return unlocked == 0;
++}
++
++}
++#endif
