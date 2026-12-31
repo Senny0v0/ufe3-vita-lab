@@ -17,6 +17,19 @@ On PS Vita, the title screen, menu, character selection and textured 3D entrance
 
 本仓库的公开构建基线仍为 **02.14**，提供运行时补丁、构建脚本、GXM 代码和匿名化测量数据。02.20 和 02.23 是后续本地测试编号。请自备日版原盘和构建依赖。这里不提供游戏数据、转换后的游戏程序、掌机模块、安装包或存档。
 
+## Contributors · 共创者
+
+这项移植由 [Senny0v0](https://github.com/Senny0v0) 和 [GPT（OpenAI Codex）](https://github.com/codex) 共同推进。
+
+| 共创者 | 分工 |
+|---|---|
+| **Senny0v0** · 项目发起人 | 确定移植方向和性能目标，在 PS Vita 上实测，拍摄画面并反馈问题 |
+| **GPT（Codex）** · AI 共创助手 | 参与运行时代码和测试脚本开发，分析崩溃与帧耗时，整理技术文档并制作宣传片 |
+
+Senny0v0 leads the project and tests on PS Vita. GPT, through OpenAI Codex, helps write code, investigate performance and document the results.
+
+上游项目及其作者的贡献见[源码与许可说明](NOTICE.md)。
+
 ## 公开构建基线 · 02.14
 
 - [渲染器](ufe_gpu.c)使用 PSV 的 GXM 画符合条件的带贴图和深度的三角形。启动时验证清屏、深度、纹理和第二次读回，绘制失败会停止并记录。游戏的 EE 执行、VU1 计算、图形命令整理、部分特效和界面仍使用 CPU。
