@@ -6,6 +6,7 @@
 !/CONTRIBUTING.md
 !/LICENSE
 !/NOTICE.md
+!/PROGRESS.md
 !/README.md
 !/analyze.py
 !/battle-710.patch
@@ -17,6 +18,7 @@
 !/clean_guest_capture.py
 !/clean_guest_host.py
 !/display.cpp
+!/intro_timing.py
 !/libvita2d-license.txt
 !/link_gxm.py
 !/manual_keys.h

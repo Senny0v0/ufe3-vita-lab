@@ -1,24 +1,27 @@
-# UFE3 Vita Lab · 奥斗 3 PSV 移植实验
+# UFE3 Vita Lab · 奥特曼格斗进化 3 × PS Vita
 
-**02.14 · 3D battle prototype · 需要 GXM 的对战测试版**
+**真机已经从标题画面走到选人，怪兽也带着贴图登场了。下一步，争取在掌机上打出第一拳。**
 
-Ultraman Fighting Evolution 3 · ウルトラマン Fighting Evolution 3 · 奥特曼格斗进化 3 · SLPS-25441
+Ultraman Fighting Evolution 3 · ウルトラマン Fighting Evolution 3 · 奥斗 3 · SLPS-25441
 
-> **PS Vita 真机进度**　主菜单已确认可以正常使用。3D 对战的真机测试还没跑完，实际帧率和稳定性仍待确认。
->
-> **Vita3K 模拟器进度**　02.14 限速测试已进入 3D 对战，双方角色可见，完成了连续 128 个游戏步的测量。下文的对战数据均来自模拟器。
+| 平台 | 已经看到的画面 | 当前进展 |
+|---|---|---|
+| PS Vita 真机 | 标题、主菜单、选人、带贴图的 3D 登场 | 02.20 登场尾段约 **2.17 帧/秒**，本轮在正式交手前提前退出。02.23 调试版已安装，等待真机复测 |
+| 限速 Vita3K | 选人、开战、攻击与受击 | 02.23 复测完成 128 个对战步，约 **0.97 帧/秒**，测试脚本已跑完 |
 
-On PS Vita hardware, the main menu works. The 3D battle test is still in progress. The capped Vita3K build reached a scripted fight and completed the 128-step measurement. Our goal is 30 distinct frames per second at normal game speed.
+两个数值来自不同平台、不同场景，不能直接比较。目标是在正常游戏速度下每秒显示 30 张新画面。**真机完整对战尚未验证。**
 
-本仓库提供原生运行时补丁、构建脚本、GXM 代码和匿名化的历史测量数据。需要自备日版原盘和本地依赖。这里没有游戏数据、转换后的游戏程序、掌机模块、可安装包或存档。请勿通过 Issue 或 PR 上传这些文件。
+[实机与模拟器进度记录](PROGRESS.md) · [本地构建](BUILD.md) · [参与协作](CONTRIBUTING.md)
 
-**也在做这个移植？** 欢迎[发一个 Issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new) 说明你的平台、技术路线、已经跑到的位置和想一起解决的问题。当前最需要能分析模型变换、VU1、PSV 图形管线或做真机复测的伙伴。See [how to contribute](CONTRIBUTING.md).
+On PS Vita, the title screen, menu, character selection and textured 3D entrances are visible. A full fight on hardware is still unverified. A capped Vita3K test completed a 128-step fight segment. **The public build recipe remains at 02.14.** The newer numbers describe local experiments.
 
-## 目前到了哪一步
+本仓库的公开构建基线仍为 **02.14**，提供运行时补丁、构建脚本、GXM 代码和匿名化测量数据。02.20 和 02.23 是后续本地测试编号。请自备日版原盘和构建依赖。这里不提供游戏数据、转换后的游戏程序、掌机模块、安装包或存档。
+
+## 公开构建基线 · 02.14
 
 - [渲染器](ufe_gpu.c)使用 PSV 的 GXM 画符合条件的带贴图和深度的三角形。启动时验证清屏、深度、纹理和第二次读回，绘制失败会停止并记录。游戏的 EE 执行、VU1 计算、图形命令整理、部分特效和界面仍使用 CPU。
 - [原生接入补丁](native-gxm.patch)把同一场景中符合条件的绘制放进同一个深度缓冲，避免后绘制的背景盖掉角色。当前仍有背景缺口、光照、雾、透明边缘和纹理透视问题。几何变换和颜色回读仍需优化。
-- 测试应用会自动完成选人和开打，随后开放约 60 个游戏步的手动输入，再自动退出。当前用途是验证移植和测量，尚不适合正常游玩。
+- 测试脚本会尝试自动选人和开打。限速模拟器能走到手动输入阶段，约 60 个游戏步后自动退出。当前版本供开发测试，尚不适合正常游玩。
 
 ### Vita3K GXM validation · 模拟器固定场景监测
 
@@ -77,6 +80,6 @@ The controller script ends at tick 1779 in this series. Limiting every run to th
 
 Working on a related port? Share the platform, stage reached and a link to your own project in an issue. We welcome reviews of the analysis, reproducible VU1 arithmetic tests and small PS Vita GXM experiments. See [contribution notes](CONTRIBUTING.md) for the current questions.
 
-如果你也在做这个游戏的移植，欢迎通过 Issue 交流进度，特别是 ARM 上的 VU1 计算、GXM 渲染和真机测量。请只提交自己有权分享的技术资料，别上传游戏文件、生成代码、密钥或原始设备日志。
+如果你也在做这个移植，欢迎[发一个 Issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new)聊聊平台、进度和遇到的问题。也欢迎交流 ARM 上的 VU1 计算、GXM 渲染和真机复测。请只提交自己有权分享的技术资料，别上传游戏文件、生成代码、密钥或原始设备日志。
 
 The project builds on the work of [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) and [PS2Recomp](https://github.com/ran-j/PS2Recomp). This independent project has no official affiliation with the game owners, Sony or the upstream maintainers. The upstream projects specify their own licenses. No game assets are included.
