@@ -122,6 +122,23 @@ class Bundle(unittest.TestCase):
             self.assertIn(key, patch)
         self.assertIn("UFE_STAGE(Display)", (SRC / "display.cpp").read_text(encoding="utf8"))
 
+    def test_vita_startup_clocks(self):
+        patch = (PATCHES / "native-gxm-v2.patch").read_text(encoding="utf8")
+        init = patch.split('vita_startup::mark("[init] 1 memory begin', 1)
+        self.assertEqual(len(init), 2)
+        block = init[0].rsplit("+#ifdef __vita__", 1)[-1].split("+#endif", 1)[0]
+        self.assertIn("+#ifdef __vita__", init[0])
+        self.assertIn("static const bool clocksLogged", block)
+        clocks = [("Arm", "arm", 444), ("Bus", "bus", 222),
+                  ("Gpu", "gpu", 222), ("GpuXbar", "xbar", 166)]
+        calls = re.findall(r"scePower\w+ClockFrequency\(\d*\)", block)
+        self.assertEqual(calls, [f"scePowerSet{k}ClockFrequency({mhz})" for k, _, mhz in clocks] +
+                                [f"scePowerGet{k}ClockFrequency()" for k, _, _ in clocks])
+        self.assertEqual(block.count("[power]"), 1)
+        for _, key, mhz in clocks:
+            self.assertIn(f"{key}_req={mhz} {key}_rc=%d {key}_mhz=%d", block)
+        self.assertIn("vita_startup::writeRecord(", block)
+
     def test_uncached_entrance_alias(self):
         patch = (PATCHES / "native-gxm-v2.patch").read_text(encoding="utf8")
         additions = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))

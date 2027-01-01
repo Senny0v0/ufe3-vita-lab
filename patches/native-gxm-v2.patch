@@ -808,10 +808,44 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
      if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
                                                     width,
                                                     height,
-@@ -1662,6 +1713,20 @@
+@@ -1090,6 +1141,31 @@
+     try
+     {
+ #if defined(PLATFORM_VITA)
++#ifdef __vita__
++        // One request per process, before EE and GXM startup. Let the system
++        // or a per-title plugin own subsequent changes, including resume.
++        static const bool clocksLogged = [] {
++            const int armRc  = scePowerSetArmClockFrequency(444);
++            const int busRc  = scePowerSetBusClockFrequency(222);
++            const int gpuRc  = scePowerSetGpuClockFrequency(222);
++            const int xbarRc = scePowerSetGpuXbarClockFrequency(166);
++
++            // Query after all requests, even if one was rejected. Keep
++            // signed results so a getter error cannot look like a frequency.
++            const int arm  = scePowerGetArmClockFrequency();
++            const int bus  = scePowerGetBusClockFrequency();
++            const int gpu  = scePowerGetGpuClockFrequency();
++            const int xbar = scePowerGetGpuXbarClockFrequency();
++            char line[288];
++            const int n = std::snprintf(line, sizeof(line),
++                "[power] arm_req=444 arm_rc=%d arm_mhz=%d bus_req=222 bus_rc=%d bus_mhz=%d "
++                "gpu_req=222 gpu_rc=%d gpu_mhz=%d xbar_req=166 xbar_rc=%d xbar_mhz=%d\n",
++                armRc, arm, busRc, bus, gpuRc, gpu, xbarRc, xbar);
++            return n > 0 && size_t(n) < sizeof(line) && vita_startup::writeRecord(line, size_t(n));
++        }();
++        if (!clocksLogged)
++            vita_startup::diagnosticMarker("power-log-failed");
++#endif
+         vita_startup::mark("[init] 1 memory begin\n");
+ #endif
+         std::cout << "[init] 1 memory begin" << std::flush;
+@@ -1660,6 +1736,20 @@
+         (void)pc; (void)rdram; (void)runtime;
+ #endif
      }
- }
-
++}
++
 +// Guest calls and scheduler dispatches used to probe the dense table twice.
 +// Keep rare module imports and empty return stubs on the original path.
 +PS2Runtime::RecompiledFunction ufeDispatchTarget(PS2Runtime &runtime, uint32_t address)
@@ -824,12 +858,10 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
 +        }
 +    }
 +    return runtime.hasFunction(address) ? runtime.lookupFunction(address) : nullptr;
-+}
-+
+ }
+
  bool PS2Runtime::hasFunction(uint32_t address) const
- {
-     uint32_t slot = 0u;
-@@ -1980,10 +2045,10 @@
+@@ -1980,10 +2070,10 @@
      {
          const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
          auto& h=intro719::history;
@@ -842,7 +874,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
              {
                  ++h.ok;
                  h.reads=polls;
-@@ -1992,14 +2057,41 @@
+@@ -1992,14 +2082,41 @@
                  h.target=targetPc;
              }
          }
@@ -887,7 +919,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
              {
                  vita_startup::diagnosticMarker("intro-null-call",uint32_t(decision));
                  vita_startup::diagnosticMarker("intro-null-reads",c.polls);
-@@ -2011,14 +2103,17 @@
+@@ -2011,14 +2128,17 @@
              }
              if(!once)
              {
@@ -907,7 +939,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
              ctx->pc=fallthroughPc;
              return !(m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles));
          }
-@@ -2043,7 +2138,8 @@
+@@ -2043,7 +2163,8 @@
          return false;
      }
 
@@ -917,7 +949,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
      {
          reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
-@@ -2065,7 +2161,6 @@
+@@ -2065,7 +2186,6 @@
          return false;
      }
 
@@ -925,7 +957,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
      const uint32_t entryPc = ctx->pc;
      const uint64_t yieldsBefore = m_eeYieldCount;
      targetFn(rdram, ctx, this);
-@@ -3080,6 +3175,35 @@
+@@ -3080,6 +3200,35 @@
              vita_startup::diagnosticMarker("run-worker-stack-unknown", static_cast<uint32_t>(stackInfo));
  #endif
          ThreadNaming::SetCurrentThreadName("GameThread");
@@ -961,7 +993,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
          try
          {
              gs_stream::Session rasterSession(&m_gifArbiter,&m_gs,[](void *p,const uint8_t *v,uint32_t n){static_cast<GS*>(p)->processGIFPacket(v,n);});
-@@ -3095,10 +3219,12 @@
+@@ -3095,10 +3244,12 @@
          }
          catch (const std::exception &e)
          {
@@ -974,7 +1006,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
              std::cerr << "Error during program execution: unknown exception" << std::endl;
          }
          gameThreadFinished.store(true, std::memory_order_release);
-@@ -3421,6 +3547,12 @@
+@@ -3421,6 +3572,12 @@
              sample("mc-sync", vita_startup::memoryCardSyncCalls.load(std::memory_order_relaxed));
              sample("mc-command", vita_startup::lastMemoryCardCommand.load(std::memory_order_relaxed));
              sample("mc-result", vita_startup::lastMemoryCardResult.load(std::memory_order_relaxed));
@@ -987,7 +1019,7 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
              sample("sync720-producer",worker720::state[0].load(std::memory_order_relaxed));
              sample("sync720-consumer",worker720::state[1].load(std::memory_order_relaxed));
              sample("sync720-bridge",worker720::state[2].load(std::memory_order_relaxed));
-@@ -3546,9 +3678,32 @@
+@@ -3546,9 +3703,32 @@
          if (!joinStatus)
          {
              vita_startup::diagnosticMarker("run-worker-joined");

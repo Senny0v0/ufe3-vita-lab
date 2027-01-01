@@ -133,6 +133,8 @@ def verify_symbols(elf: Path, reference=False):
     names = {"ufe_gpu_draw","ufe_gpu_probe" if reference else "ufe_gpu_present","ufeSceneTick","sceGxmDraw","__wrap_InitWindow", "__wrap_EndDrawing", "pthread_attr_setstacksize",
              "pthread_create", "pthread_join", "readManualKeys", "sampleManualKeys",
              "savedManualKeys", "ps2FindVu1AotProgram(unsigned long long)"}
+    names.update(f"scePower{op}{domain}ClockFrequency"
+                 for op in ("Set", "Get") for domain in ("Arm", "Bus", "Gpu", "GpuXbar"))
     if not reference:
         names.update(("sceGxmDisplayQueueAddEntry", "sceGxmNotificationWait", "ufeSceneShow"))
     forbidden = ("__wrap_time", "__wrap__ZN11EeScheduler13checkpointDueEj", "initBudget()",

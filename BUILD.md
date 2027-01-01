@@ -96,6 +96,14 @@ python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-v2" \
 
 先生成 01.18 基线，再按 02.20 的编译方式把 12 个对象替换到两个静态库，再用第 13 个对象替换直接链接的堆配置。其余翻译单元继续使用基线头文件。VU1 构建依次应用 FIFO、事件延迟结算、FMAC 合并和标量浮点优化。链接器检查手柄、线程、显示和 VU1 入口，拒绝带有限速器或固定日历的可执行文件。重新预链接 ERX 后须与原始本地输出逐文件一致。
 
+### Startup clocks in 02.25 · 启动频率
+
+Both profile and fast request ARM 444, bus 222, GPU 222 and GPU XBAR 166 MHz once per process before EE memory and graphics initialization. The existing Vita link includes `ScePower_stub`. Look for the latest `[power]` line in `ux0:data/UFDR00001/boot.log` immediately before `[init] 1 memory begin`. Each domain records its request (`_req`), setter return code (`_rc`) and signed getter result after all four requests (`_mhz`). Negative results indicate errors. Startup continues even if a request fails.
+
+PSVshellPlus can override the requests with a per-title lock. The app never requests 500 MHz or reapplies settings each frame. Compare the app readings with the in-game panel on hardware. Vita3K only verifies the software path.
+
+两个版本都只在进程启动时请求一次频率。查看 `boot.log` 最新的 `[power]` 行，按 CPU、总线、GPU、XBAR 顺序核对请求值、返回码和应用读数。500 MHz 由 PSVshellPlus 控制，请结合真机面板判断锁频效果。
+
 ### Memory and exit checks in 02.25
 
 The newlib heap is 128 MiB. The linker replaces the direct runner object that owns the heap setting. Use a fresh private work directory. The frame cache retains the 640-pixel pitch and allocates only the active rows. A 640 × 224 surface uses 560 KiB. The profile records newlib arena size, live allocation bytes and the allocator’s top chunk in `progress719.txt`. These counters cannot measure total system memory or GPU activity.
