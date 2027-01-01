@@ -1,4 +1,4 @@
-"""Build a private 02.14 device test from two pinned checkouts and local inputs.
+"""Build a private 02.20 device test from two pinned checkouts and local inputs.
 
 Run native_gxm.py alone to audit the source patches without a disc or SDK.
 This entry point never installs, deploys, contacts a device or runs the game.
@@ -30,10 +30,10 @@ from vu_scalar_fast import optimize
 MODULES = ("libGL.suprx", "libGLESv2.suprx", "libIMGEGL.suprx", "libgpu_es4_ext.suprx",
            "libpvrPSP2_WSEGL.suprx")
 SSE_HEADER = "78632498a57bf7e080e84cb8d74c47ce93b204cece77eab79de2908eb8bc92ed"
-TITLE = "UFE3 Battle Test 02.14"
+TITLE = "UFE3 Battle Test 02.20"
 TITLE_ID = "UFDR00001"
-VERSION = "02.14"
-PACKAGE = "ps2EntryRunner-r6-startup96-direct-battle714.vpk"
+VERSION = "02.20"
+PACKAGE = "ps2EntryRunner-r6-startup96-direct-battle720.vpk"
 
 
 def environment(sdk: Path, sse: Path):
@@ -235,7 +235,7 @@ def main():
         return
     sp.run(["ninja", "-C", build, "-j1", *special], check=True)
     sp.run(["ninja", "-C", build, "-j", str(options.jobs), "ps2EntryRunner"], check=True)
-    libs = compile_profile(build, native, profile, work / "replacement")
+    libs = compile_profile(build, native, profile, work / "replacement", game / "disc/SLPS_254.41")
     vu = vu1(game, options.capture.resolve(), build, work / "vu1-arm-scalar")
     dest = work / "device"
     link(build, libs, vu, dest)

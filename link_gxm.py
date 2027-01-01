@@ -1,14 +1,16 @@
 """Compile the on-device runtime overlay and link the private ARM executable."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess as sp
 
-from clean_guest import check_elf, digest, nonempty, require
+from clean_guest import BOOT, check_elf, digest, nonempty, require
 from native_gxm import HERE, fingerprint
 
 GXX = "arm-vita-eabi-g++"
@@ -32,9 +34,25 @@ def compile_args(entry, source, obj):
     return args
 
 
-def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path):
+def guard_definitions(boot: Path):
+    """Derive the seven comparison constants locally from the verified boot file."""
+    data = boot.read_bytes()
+    require(len(data) == 2979640 and hashlib.sha256(data).hexdigest() == BOOT,
+            "Expected the original SLPS_254.41 boot file")
+    # The pinned ELF has a single PT_LOAD at file offset 0x1000, VA 0x200000.
+    start = 0x1000 + (0x20EECC - 8 - 0x200000)
+    reference = data[start:start + 28]
+    require(hashlib.sha256(reference).hexdigest() ==
+            "4314276dd49fa4ed1d24e6e9a3fe996e1550432558f4c5343dfa7bf56df632ca",
+            "Unexpected local entrance reference")
+    return [f"-DUFE_GUARD_WORD_{i}=0x{value:08x}u"
+            for i, value in enumerate(struct.unpack("<7I", reference))]
+
+
+def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, boot: Path):
     manifest = json.loads((HERE / "native.json").read_text(encoding="utf8"))
-    require(fingerprint(overlay) == (19, manifest["gxm"]), "Unverified overlay")
+    require(fingerprint(overlay) == (21, manifest["device"]), "Unverified overlay")
+    guards = guard_definitions(boot)
     sources = {Path(p) for p in manifest["battle-710.patch"]["files"] if p.endswith(".cpp")}
     entries = [item for item in database(build) if Path(item["file"]).is_relative_to(baseline)
                and Path(item["file"]).relative_to(baseline) in sources]
@@ -46,6 +64,8 @@ def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path):
         src = overlay / original.relative_to(baseline)
         obj = output / Path(entry["output"]).name
         args = compile_args(entry, src, obj)
+        if original.name == "ps2_runtime.cpp":
+            args.extend(guards)
         args[1:1] = ["-I" + str(overlay / name) for name in
                      ("ps2xRuntime/src", "ps2xRuntime/include", "ps2xIOP/include", "ps2xIOP/src")]
         args += ["-iquote", str(original.parent)]

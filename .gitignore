@@ -18,6 +18,7 @@
 !/clean_guest_capture.py
 !/clean_guest_host.py
 !/display.cpp
+!/handoff-720.patch
 !/intro_timing.py
 !/libvita2d-license.txt
 !/link_gxm.py
@@ -27,6 +28,7 @@
 !/native_gxm.py
 !/test_analyze.py
 !/test_gxm.py
+!/test_worker720.cpp
 !/ufe_gpu.c
 !/ufe_gpu.h
 !/vita-runtime.patch

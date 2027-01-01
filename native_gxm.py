@@ -110,14 +110,18 @@ def prepare(game: Path, work: Path):
             profile.parent.mkdir()
             require(fingerprint(changed) == (17,meta["profile"]), "Intermediate profile mismatch")
             overlay(changed, "native-gxm.patch",meta["native-gxm.patch"])
+            require(fingerprint(changed) == (19, meta["gxm"]), "02.14 renderer mismatch")
+            overlay(changed, "handoff-720.patch", meta["handoff-720.patch"])
+            require(fingerprint(changed) == (21, meta["device"]), "02.20 source mismatch")
             base.rename(stage)
             changed.rename(profile)
     require(fingerprint(stage) == (meta["stage_count"], meta["stage"]), "Baseline source mismatch")
-    require(fingerprint(profile) == (19, meta["gxm"]), "Battle source mismatch")
-    for name in ("vita-runtime.patch", "battle-710.patch","native-gxm.patch"):
+    require(fingerprint(profile) == (21, meta["device"]),
+            "Expected the 02.20 source profile. Use a fresh directory for each version.")
+    for name in ("vita-runtime.patch", "battle-710.patch", "native-gxm.patch", "handoff-720.patch"):
         raw = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(raw).hexdigest() == meta[name]["sha256"], f"Changed patch {name}")
-    print("Verified runtime and mandatory GXM renderer (12 C++ files and 7 headers).", flush=True)
+    print("Verified 02.20 runtime with GXM (12 C++ files and 9 headers/includes).", flush=True)
     return stage, profile
 
 

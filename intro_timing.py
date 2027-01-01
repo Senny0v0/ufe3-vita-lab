@@ -1,12 +1,16 @@
-"""Recalculate the 02.20 PS Vita entrance summary using only elapsed intervals.
+"""Recalculate three separate 02.20 measurements from elapsed times.
 
-Each value is the time between two consecutive visible updates in microseconds.
-There are 61 display boundaries, giving 60 intervals. No absolute timestamps,
-addresses or device identifiers are included. This is not a battle benchmark.
+ENTRANCE_US contains 60 intervals between 61 visible PS Vita updates.
+The earlier device window and two capped Vita3K runs have aggregate data only.
+No on-device fight speed was measured.
 """
 from math import ceil
 from statistics import median
 
+
+PRE_3D_MS = 105024 - 100032
+PRE_3D_UPDATES = 736 - 654
+CAPPED_FIGHT_US = (134428396, 135595904)  # 128 steps per run, [1668, 1796)
 
 ENTRANCE_US = (
     467192, 450389, 467141, 467121, 483817, 450460, 467135, 467122, 467145, 450451,
@@ -33,7 +37,12 @@ def summarize(gaps):
 
 
 if __name__ == "__main__":
+    print(f"PS Vita 02.20 | before first 3D draw | {PRE_3D_UPDATES} updates in "
+          f"{PRE_3D_MS / 1000:.3f} s | {PRE_3D_UPDATES * 1000 / PRE_3D_MS:.3f} updates/s")
     result = summarize(ENTRANCE_US)
     print("PS Vita 02.20 | 3D entrance only")
     print("{updates} updates in {seconds:.6f} s | {updates_per_second:.3f} updates/s".format(**result))
     print("Median {median_ms:.3f} ms | P95 {p95_ms:.3f} ms".format(**result))
+    for i, us in enumerate(CAPPED_FIGHT_US, 1):
+        print(f"Capped Vita3K 02.20 | fight run {i} | 128 steps in {us / 1e6:.6f} s | "
+              f"{128e6 / us:.3f} steps/s")

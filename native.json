@@ -74,8 +74,35 @@
     },
     "sha256": "99c4ed76ad37ca56bce51be561e9434da55538a311d939ae8ab5a1ea54740ad3"
   },
+  "device": "507e4ed914f93ca534e699c3206f9f879024b5205c4a08a79aca5c2fb2ed8a2a",
+  "device_version": "02.20",
   "gxm": "969296c97b5967139eef43c2d6a855d13105b4f696e403072fea5095866e904a",
   "gxm_version": "02.14",
+  "handoff-720.patch": {
+    "files": {
+      "ps2xRuntime/include/load718.h": [
+        null,
+        "3c61f4a041117cd3b7bb89eafc4e52a08e60fb3912d13b94acf2066acff52db8"
+      ],
+      "ps2xRuntime/include/runtime/gs/gs_path1_queue.h": [
+        "a27c54d37a9f027576a83a35c517428fe55c383fda110fb5ed1a22238264cb89",
+        "52214897552072d453a9ee2610dde1ac22dc08a978649d9c1093604bfde9fcbf"
+      ],
+      "ps2xRuntime/include/runtime/gs/gxm_scene.inc": [
+        "4417dcbf2f4f053dcb413928840dddb490562d0c688fc1ce39c0d6bddadf09f2",
+        "812ea1bd367b7e44801ee3a36f7a37f2baf9aa08c3bbb9cd986ee0b5eb2518f8"
+      ],
+      "ps2xRuntime/include/worker720.h": [
+        null,
+        "e1566dcc0c8a606d06425c844aa2fe2b2c032205c61945b4a9f76307b7f9bf42"
+      ],
+      "ps2xRuntime/src/lib/ps2_runtime.cpp": [
+        "066e129ab08d247b47c6c8562e0170a5f0454074919bb020c6e6630292405424",
+        "e3fa44f8d757917128ea8e7891cc2740ecde406c7bf8e723b8be75279df4ea5b"
+      ]
+    },
+    "sha256": "504c533bbd4743471e4e6723b912f29799f9839f50f00b2d09f2f42934237c90"
+  },
   "native-gxm.patch": {
     "files": {
       "ps2xRuntime/include/runtime/gs/gs_cpu_backend.h": [

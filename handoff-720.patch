@@ -1,0 +1,661 @@
+diff --git a/ps2xRuntime/include/load718.h b/ps2xRuntime/include/load718.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/load718.h
+@@ -0,0 +1,72 @@
++// 02.18 native hardware. Snapshot from the display thread only.
++// No clock changes, overlays, sleeps, GPU queries or per-primitive code.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#ifndef TEST_LOAD718
++#include <psp2/kernel/threadmgr.h>
++#include <psp2/io/fcntl.h>
++#include <psp2/power.h>
++#endif
++namespace load718 {
++enum Role { display, ee, raster, submit };
++inline std::atomic<int> ids[4]{};
++inline void bind(Role r) noexcept {
++    ids[r].store(sceKernelGetThreadId(),std::memory_order_release);
++}
++struct Counter {
++    int rc=-1;
++    uint64_t raw=0;
++};
++inline Counter read(Role role) {
++    const auto id=ids[role].load(std::memory_order_acquire);
++    if(id<=0)return {};
++    SceKernelThreadInfo info{};
++    info.size=sizeof(info);
++    const int rc=sceKernelGetThreadInfo(id,&info);
++    return {rc,rc?0u:info.runClocks};
++}
++struct Recorder {
++    uint32_t due=0, rows=0, failures=0;
++    bool entry=false,exit=false;
++    static bool writeBytes(int fd,const char *p,unsigned n) {
++        while(n) {
++            const int k=sceIoWrite(fd,p,n);
++            if(k<=0||unsigned(k)>n)return false;
++            p+=k;n-=unsigned(k);
++        }
++        return true;
++    }
++    void sample(uint32_t ms, uint32_t tick, uint32_t progress) {
++        if(failures||!ms)return;
++        const bool firstFight=progress>=1668u&&!entry;
++        const bool lastFight=progress>=1796u&&!exit;
++        if(ms<due&&!firstFight&&!lastFight)return;
++        entry|=firstFight;exit|=lastFight;due=ms+2500u;
++        const uint64_t t=sceKernelGetSystemTimeWide();
++        SceKernelSystemInfo info{};
++        info.size=sizeof(info);
++        const int rc=sceKernelGetSystemInfo(&info);
++        const auto a=read(display),b=read(ee),c=read(raster),d=read(submit);
++        const int arm=scePowerGetArmClockFrequency(),gpu=scePowerGetGpuClockFrequency(),
++                  xbar=scePowerGetGpuXbarClockFrequency();
++        const unsigned span=unsigned(sceKernelGetSystemTimeWide()-t);
++        const char head[]="ms\ttick\tprogress\tread_us\tarm_mhz\tgpu_mhz\txbar_mhz\tsystem_rc\tmask\tidle0\tidle1\tidle2\tidle3\tdisplay_rc\tdisplay_raw\tee_rc\tee_raw\traster_rc\traster_raw\tsubmit_rc\tsubmit_raw\n";
++        char line[480];
++        const int n=std::snprintf(line,sizeof(line),"%u\t%u\t%u\t%u\t%d\t%d\t%d\t%d\t%u\t%llu\t%llu\t%llu\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\n",
++          ms,tick,progress,span,arm,gpu,xbar,rc,rc?0u:unsigned(info.activeCpuMask),
++          (unsigned long long)info.cpuInfo[0].idleClock,(unsigned long long)info.cpuInfo[1].idleClock,
++          (unsigned long long)info.cpuInfo[2].idleClock,(unsigned long long)info.cpuInfo[3].idleClock,
++          a.rc,(unsigned long long)a.raw,b.rc,(unsigned long long)b.raw,
++          c.rc,(unsigned long long)c.raw,d.rc,(unsigned long long)d.raw);
++        if(n<=0||unsigned(n)>=sizeof(line)){++failures;return;}
++        const int fd=sceIoOpen("ux0:data/UFDR00001/device-load718.tsv",
++            SCE_O_CREAT|SCE_O_WRONLY|(rows?SCE_O_APPEND:SCE_O_TRUNC),0666);
++        if(fd<0){++failures;return;}
++        const bool wrote=(rows||writeBytes(fd,head,sizeof(head)-1))&&writeBytes(fd,line,unsigned(n));
++        if(sceIoClose(fd)<0||!wrote)++failures;
++        else ++rows;
++    }
++};
++}
+diff --git a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+--- a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
++++ b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+@@ -1,3 +1,7 @@
++#ifndef TEST_WORKER720
++#include "load718.h"
++#endif
++#include "worker720.h"
+ #pragma once
+ // Optional synchronous VIF1 windows with ordered overlap of VU computation
+ // and vertex-only GS packets. The worker never accesses EE or VU storage.
+@@ -53,10 +57,12 @@
+         alignas(16) uint8_t payload[24576];
+     };
+     struct Work {
+-        std::mutex gate;
+-        std::condition_variable ready,free;
+-        bool stop=false, initialized=false, supported=false;
+-        uint32_t pending=0;
++        worker720::Event ready{"ufe720path"},free{"ufe720free"};
++        std::atomic<bool> stop{false},initialized{false};
++        bool supported=false;
++        // Only the producer advances writing; only the consumer advances reading.
++        // The counter publishes page contents and acknowledges consumption.
++        std::atomic<uint32_t> pending{0};
+         Page ring[capacity];
+         pthread_t thread{};
+     };
+@@ -82,28 +88,28 @@
+         return nullptr;
+     }
+     void worker() {
++        load718::bind(load718::raster);
+         auto &w=*work;
+         uint32_t reading=0;
+-        std::unique_lock<std::mutex> lock(w.gate);
+         w.supported=std::fesetround(FE_TOWARDZERO)==0 && std::fegetround()==FE_TOWARDZERO
+                  && std::fesetround(FE_TONEAREST)==0 && std::fegetround()==FE_TONEAREST;
+         w.initialized=true;
+-        w.free.notify_one();
++        w.free.notify();
+         if (!w.supported) return;
+         int mode=FE_TONEAREST;
+         for (;;) {
+-            w.ready.wait(lock,[&]{return w.pending || w.stop;});
+-            if (!w.pending) break;
++            worker720::phase(worker720::consumer,1);
++            w.ready.wait([&]{return w.pending.load()!=0 || w.stop.load();},16000);
++            if (!w.pending.load()) break;
++            worker720::phase(worker720::consumer,2);
+             auto &page=w.ring[reading];
+-            lock.unlock();
+             if (page.mode!=mode) {std::fesetround(page.mode);mode=page.mode;}
+             draw(page);
+             packets.fetch_add(page.count,std::memory_order_relaxed);
+             pages.fetch_add(1u,std::memory_order_relaxed);
+             reading=(reading+1u)%capacity;
+-            lock.lock();
+-            --w.pending;
+-            if (!w.pending || w.pending==capacity-1u) w.free.notify_one();
++            const uint32_t left=--w.pending;
++            if (!left || left==capacity-1u) w.free.notify();
+         }
+     }
+     bool start() {
+@@ -117,22 +123,25 @@
+                 pthread_create(&work->thread,&a,entry,this)==0;
+         pthread_attr_destroy(&a);
+         if (!ok) {work.reset();return false;}
+-        std::unique_lock<std::mutex> lock(work->gate);
+-        work->free.wait(lock,[&]{return work->initialized;});
++        worker720::phase(worker720::producer,1);
++        work->free.wait([&]{return work->initialized.load();});
++        worker720::phase(worker720::producer,0);
+         if (work->supported) return true;
+-        lock.unlock();
+         pthread_join(work->thread,nullptr);
+         work.reset();
+         return false;
+     }
+     void publish() {
+         auto &w=*work;
+-        std::unique_lock<std::mutex> lock(w.gate);
+-        if (++w.pending==1u) w.ready.notify_one();
++        const uint32_t occupied=++w.pending;
++        if (occupied==1u) w.ready.notify();
+         posted=true;
+         writing=(writing+1u)%capacity;
+-        if (w.pending==capacity)
+-            w.free.wait(lock,[&]{return w.pending<capacity;});
++        if (occupied==capacity) {
++            worker720::phase(worker720::producer,2);
++            w.free.wait([&]{return w.pending.load()<capacity;});
++            worker720::phase(worker720::producer,0);
++        }
+         w.ring[writing].count=w.ring[writing].used=0u;
+     }
+     bool push(const uint8_t *p,uint32_t bytes) {
+@@ -167,8 +176,9 @@
+             publish();
+         }
+         if (posted) {
+-            std::unique_lock<std::mutex> lock(work->gate);
+-            work->free.wait(lock,[&]{return !work->pending;});
++            worker720::phase(worker720::producer,3);
++            work->free.wait([&]{return !work->pending.load();});
++            worker720::phase(worker720::producer,0);
+             posted=false;
+         }
+     }
+@@ -183,11 +193,8 @@
+         waitForRaster();
+         bound=previous;
+         if (!work) return;
+-        {
+-            std::lock_guard<std::mutex> lock(work->gate);
+-            work->stop=true;
+-        }
+-        work->ready.notify_one();
++        work->stop.store(true);
++        work->ready.notify();
+         pthread_join(work->thread,nullptr);
+     }
+     static bool submit(const void *token,bool immediate,const uint8_t *data,uint32_t bytes) {
+diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+--- a/ps2xRuntime/include/runtime/gs/gxm_scene.inc
++++ b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+@@ -1,3 +1,5 @@
++#include "load718.h"
++#include "worker720.h"
+ // Private on-device experiment. This is a 3D layer, not a general GS replacement.
+ // Requires a CT32 target and an observed full Z24 zero clear on the VS route.
+ // An incomplete GXM pass never reaches VRAM. Only one GXM thread owns the context.
+@@ -99,10 +101,8 @@
+ };
+ struct Layer {
+     pthread_t thread{};
+-    std::mutex mutex;
+-    std::condition_variable signal;
+-    bool created=false,initialized=false,job=false,stop=false,active=false;
+-    int result=-100;
++    worker720::GxmJob exchange;
++    bool created=false,active=false;
+     uint32_t samples[4]{};
+     std::array<ImageData,MaxImages> images;
+     unsigned nimage=0,texels=0,last=MaxImages,fbp=UINT32_MAX;
+@@ -124,8 +124,10 @@
+         nimage=texels=0; last=MaxImages; fbp=UINT32_MAX;
+     }
+     int render() {
++        worker720::phase(worker720::graphics,2);
+         int status=ufe_gpu_begin(0);
+         if (status) return status;
++        worker720::phase(worker720::graphics,3);
+         for(unsigned i=0;i<calls.size();++i) {
+             const auto& c=calls[i];
+             const auto& tex=images[c.image];
+@@ -134,26 +136,20 @@
+                      UFE_GPU_DEPTH_TEST|UFE_GPU_DEPTH_WRITE|UFE_GPU_ALPHA_APPROX);
+             if(status)break;
+         }
++        worker720::phase(worker720::graphics,4);
+         int done=ufe_gpu_end(status?nullptr:pixels.data(),W);
+         return status?status:done;
+     }
+     static void* entry(void *opaque) {
++        load718::bind(load718::submit);
+         auto& l=*static_cast<Layer*>(opaque);
+         int rc=ufe_gpu_init(W,H);
+         if(!rc) {
+             for(int k=0;k<3;++k) { rc=ufe_gpu_probe(l.samples); if(rc!=UFE_GPU_ERR_READBACK)break; }
+         }
+-        std::unique_lock<std::mutex> lock(l.mutex);
+-        l.result=rc; l.initialized=true; l.signal.notify_all();
+-        while(!rc) {
+-            l.signal.wait(lock,[&]{return l.job || l.stop;});
+-            if(l.stop)break;
+-            lock.unlock();
+-            int draw=l.render();
+-            lock.lock();
+-            l.result=draw; l.job=false; l.signal.notify_all();
+-        }
+-        lock.unlock();
++        l.exchange.initialize(rc);
++        while(!rc && l.exchange.take())l.exchange.completed(l.render());
++        worker720::phase(worker720::graphics,5);
+         ufe_gpu_shutdown();
+         return nullptr;
+     }
+@@ -169,8 +165,7 @@
+         }
+         if(err) { mark("gxm-thread-failed",uint32_t(err));return; }
+         created=true;
+-        std::unique_lock<std::mutex> lock(mutex);
+-        signal.wait(lock,[&]{return initialized;});
++        const int result=exchange.startup();
+         mark("gxm-probe",uint32_t(result));
+         for(unsigned i=0;i<4;++i){
+             char k[24];std::snprintf(k,sizeof(k),"gxm-sample-%u",i);mark(k,samples[i]);
+@@ -183,7 +178,7 @@
+     }
+     void close() {
+         if(created) {
+-            {std::lock_guard<std::mutex> hold(mutex);stop=true;signal.notify_all();}
++            exchange.finish();
+             if(pthread_join(thread,nullptr)) { mark("gxm-not-joined",1);return; }
+             created=false;
+         }
+@@ -255,12 +250,7 @@
+         if(vertices.empty())return;
+         int rc=0; unsigned touched=0;
+         auto before=Clock::now();
+-        {
+-            std::unique_lock<std::mutex> lock(mutex);
+-            job=true;signal.notify_all();
+-            signal.wait(lock,[&]{return !job;});
+-            rc=result;
+-        }
++        rc=exchange.submit();
+         const auto submitUs=elapsed(before);
+         before=Clock::now();
+         if(!rc) {
+@@ -275,6 +265,7 @@
+             if(!touched && vertices.size()>=3072u)rc=-110;
+         }
+         const auto mergeUs=elapsed(before);
++        worker720::phase(worker720::bridge,0);
+         if(!rc) {
+             if(touched && vertices.size()>=3072u) {
+                 const auto lastTick=lastGood.load(std::memory_order_relaxed);
+diff --git a/ps2xRuntime/include/worker720.h b/ps2xRuntime/include/worker720.h
+new file mode 100644
+--- /dev/null
++++ b/ps2xRuntime/include/worker720.h
+@@ -0,0 +1,72 @@
++// CPU handoff for the bounded Path1 FIFO and synchronous GXM job. A notification
++// only shortens a wait. The atomics own state and enforce publication order.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#ifndef TEST_WORKER720
++#include <psp2/kernel/threadmgr.h>
++#endif
++namespace worker720 {
++enum Lane { producer, consumer, bridge, graphics };
++inline std::atomic<unsigned> state[4]{};
++inline std::atomic<unsigned> retried{0}, missed{0}, waits{0}, fallback{0};
++inline void phase(Lane lane,unsigned n) {state[lane].store(n,std::memory_order_relaxed);}
++struct Event {
++    const int id;
++    std::atomic<bool> sleeping{false};
++    Event(const Event&)=delete;
++    Event& operator=(const Event&)=delete;
++    explicit Event(const char* name):id(sceKernelCreateSema(name,0,0,1,nullptr)){
++        if(id<0)++fallback;
++    }
++    ~Event(){if(id>=0)sceKernelDeleteSema(id);}
++    void notify() {
++        // At most one waiter per direction. A stale or coalesced signal
++        // cannot acknowledge a job. Only the condition below can.
++        if(sleeping.exchange(false) && id>=0 && sceKernelSignalSema(id,1)<0)++missed;
++    }
++    template<class Predicate> void wait(Predicate ready,unsigned timeout=3000) {
++        while(!ready()) {
++            sleeping.store(true);
++            if(!ready()) {
++                ++waits;
++                if(id>=0) {
++                    unsigned us=timeout;
++                    const int rc=sceKernelWaitSema(id,1,&us);
++                    if(rc<0 && ready())++retried;
++                    else if(rc<0 && us==timeout)sceKernelDelayThread(100);
++                } else sceKernelDelayThread(100);
++            }
++            sleeping.store(false);
++        }
++    }
++};
++// One job in flight. The existing raster lock protects the submitting end.
++// Do not release image storage until the draw thread has completed readback.
++struct GxmJob {
++    Event ready{"ufe720gpu"},done{"ufe720reply"};
++    std::atomic<bool> initialized{false},stop{false},job{false};
++    int result=-100;
++    void initialize(int rc){ result=rc;initialized.store(true);done.notify(); }
++    int startup(){done.wait([&]{return initialized.load();});return result;}
++    bool take(){
++        phase(graphics,1);
++        ready.wait([&]{return job.load()||stop.load();},16000);
++        return job.load();
++    }
++    void completed(int rc){
++        result=rc;
++        job.store(false);
++        done.notify();
++    }
++    int submit(){
++        phase(bridge,1);
++        job.store(true);
++        ready.notify();
++        done.wait([&]{return !job.load();});
++        phase(bridge,2);
++        return result;
++    }
++    void finish(){stop.store(true);ready.notify();}
++};
++}
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,3 +1,100 @@
++#include "load718.h"
++#include "worker720.h"
++// Entrance diagnostics introduced in 02.19. Included only by the runtime translation unit.
++#include <cstdint>
++#include <cstring>
++#include <cstdio>
++namespace intro719 {
++constexpr uint32_t caller = 0x20eeccu, resume = caller + 8u;
++struct Call {
++    uint32_t site, target, fallthrough, ra, object, arg, type, table, slot, stack, polls;
++    bool indirect;
++};
++enum class Decision : unsigned { untouched, once, repeat, context, code, object, callback, stack };
++inline uint32_t word(const uint8_t* data,uint32_t offset) {
++    uint32_t out;
++    std::memcpy(&out,data+offset,sizeof(out));
++    return out;
++}
++inline bool valid(uint32_t size,uint32_t addr,uint32_t bytes) {
++    // Only ordinary aligned EE main memory, no peripheral reads, aliases or wrapped offsets.
++    return addr>=0x10000u && !(addr&3u) && addr<size && bytes<=size-addr;
++}
++inline Decision examine(const Call& c,const uint8_t *ram,uint32_t size,bool used) {
++    if(!c.indirect || c.site!=caller || c.target!=0u || c.polls<1540u || c.polls>1550u)
++        return Decision::untouched;
++    if(used)return Decision::repeat;
++    if(c.fallthrough!=resume || c.ra!=resume || c.arg!=c.object || c.type!=0 || c.slot!=0)
++        return Decision::context;
++    if(!ram || !valid(size,caller-8u,28u) ||
++       word(ram,caller-8u)!=UFE_GUARD_WORD_0 || word(ram,caller-4u)!=UFE_GUARD_WORD_1 ||
++       word(ram,caller)!=UFE_GUARD_WORD_2 || word(ram,caller+4u)!=UFE_GUARD_WORD_3 ||
++       word(ram,resume)!=UFE_GUARD_WORD_4 || word(ram,resume+4u)!=UFE_GUARD_WORD_5 ||
++       word(ram,resume+8u)!=UFE_GUARD_WORD_6) return Decision::code;
++    if(!valid(size,c.object,20u) || ram[c.object+19u]!=0 || word(ram,c.object)!=c.table)
++        return Decision::object;
++    if(c.table && !valid(size,c.table,8u))return Decision::callback;
++    if(word(ram,c.table+4u)!=0u)return Decision::callback;
++    if(!valid(size,c.stack,16u) || (c.stack&7u) ||
++       !valid(size,word(ram,c.stack+8u),4u))return Decision::stack;
++    return Decision::once;
++}
++// A very low frame rate is normal in this experiment. A completely stationary
++// input sequence for a minute in the scripted 3D phase is not. Exclude long
++// gaps (sleep / suspended process). A live display loop must see the timeout.
++struct Watch {
++    uint32_t lastMs=0, input=0, idle=0;
++    bool armed=false;
++    bool update(uint32_t ms,uint32_t progress) {
++        const bool active=progress>=1330u && progress<1860u;
++        const uint32_t dt=ms-lastMs;
++        if(!active || !armed || input!=progress)idle=0;
++        else if(dt<=5000u)idle+=dt;
++        lastMs=ms;
++        input=progress;
++        armed=active;
++        return armed && idle>=60000u;
++    }
++};
++// Flatten the per-sample metric files into one append, preserving the old
++// keys. An id and a footer distinguish a different run and an incomplete tail.
++struct Progress {
++    uint32_t id=0, groups=0, failures=0, totalUs=0, maxUs=0;
++    unsigned used=0, count=0;
++    char data[3072]{};
++    void add(uint32_t second,const char* key,uint32_t value) {
++        if(failures)return;
++        const int n=std::snprintf(data+used,sizeof(data)-used,"at%03us-%s-%08x\n",
++                                  unsigned(second),key,unsigned(value));
++        if(n<=0 || unsigned(n)>=sizeof(data)-used){++failures;return;}
++        used+=unsigned(n);++count;
++    }
++    void flush(uint32_t second) {
++        if(failures || !count)return;
++        const int n=std::snprintf(data+used,sizeof(data)-used,"end %08x %u %u\n",unsigned(id),unsigned(second),count);
++        if(n<=0 || unsigned(n)>=sizeof(data)-used){++failures;return;}
++        const auto start=sceKernelGetSystemTimeWide();
++        int fd=sceIoOpen("ux0:data/UFDR00001/progress719.txt",
++                         SCE_O_CREAT|SCE_O_WRONLY|(groups?SCE_O_APPEND:SCE_O_TRUNC),0666);
++        if(fd<0){++failures;return;}
++        bool wrote=load718::Recorder::writeBytes(fd,data,used+unsigned(n));
++        if(sceIoClose(fd)<0 || !wrote){++failures;return;}
++        const uint32_t us=uint32_t(sceKernelGetSystemTimeWide()-start);
++        totalUs+=us;
++        if(us>maxUs)maxUs=us;
++        ++groups;used=count=0;
++    }
++};
++} // namespace intro719
++
++// State owned by the EE worker. Sample only after join or from that worker.
++namespace intro719 {
++struct History {
++    uint32_t calls=0, ok=0, object=0, table=0, target=0, reads=0;
++    bool used=false;
++};
++static History history;
++}
+ #if defined(PLATFORM_VITA)
+ #include "vita_startup_trace.h"
+ #include <psp2/ctrl.h>
+@@ -1878,6 +1975,55 @@
+     g_branchRing[g_branchRingPos++ & 63u] = {sourcePc, targetPc, getRegU32(ctx, 29), getRegU32(ctx, 31), static_cast<uint8_t>(kind)};
+     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+
++#if defined(PLATFORM_VITA)
++    if (sourcePc==intro719::caller && kind==GuestBranchKind::IndirectCall)
++    {
++        const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
++        auto& h=intro719::history;
++        if (polls>=1500u && polls<1660u)
++        {
++            ++h.calls;
++            if(targetPc!=0u && polls>=1540u && polls<=1550u)
++            {
++                ++h.ok;
++                h.reads=polls;
++                h.object=getRegU32(ctx,16);
++                h.table=getRegU32(ctx,14);
++                h.target=targetPc;
++            }
++        }
++        if(targetPc==0u && polls>=1540u && polls<=1550u)
++        {
++            const intro719::Call c{sourcePc,targetPc,fallthroughPc,getRegU32(ctx,31),
++                getRegU32(ctx,16),getRegU32(ctx,4),getRegU32(ctx,5),getRegU32(ctx,14),
++                getRegU32(ctx,15),getRegU32(ctx,29),polls,true};
++            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,h.used);
++            const bool once=decision==intro719::Decision::once;
++            if(!h.used)
++            {
++                vita_startup::diagnosticMarker("intro-null-call",uint32_t(decision));
++                vita_startup::diagnosticMarker("intro-null-reads",c.polls);
++                vita_startup::diagnosticMarker("intro-null-obj",c.object);
++                vita_startup::diagnosticMarker("intro-null-table",c.table);
++                vita_startup::diagnosticMarker("intro-null-tick",uint32_t(m_memory.gs().vsyncTick.load(std::memory_order_relaxed)));
++                if(rdram && intro719::valid(PS2_RAM_SIZE,c.stack,16))
++                    vita_startup::diagnosticMarker("intro-null-parent",intro719::word(rdram,c.stack+8u));
++            }
++            if(!once)
++            {
++                if(h.used)vita_startup::diagnosticMarker("intro-null-repeat",polls);
++                reportMissingFunction(rdram,ctx,targetPc,sourcePc,kind,debugName);
++                requestStop();
++                return false;
++            }
++            // Leave all live registers and guest memory alone. Resume at the
++            // existing epilogue, including if this safe point yields immediately.
++            h.used=true;
++            ctx->pc=fallthroughPc;
++            return !(m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles));
++        }
++    }
++#endif
+     // Every inter-function transfer is also a deterministic EE safe point.
+     // Backward edges inside generated functions use eeCheckpointDue(), while
+     // this charge bounds straight-line call chains that have no local loop.
+@@ -2913,6 +3059,7 @@
+     auto runWorker = [&]()
+                            {
+ #if defined(PLATFORM_VITA)
++        load718::bind(load718::ee);
+         const auto workerId = sceKernelGetThreadId();
+         vita_startup::diagnosticMarker("run-worker-start", static_cast<uint32_t>(workerId));
+         SceKernelThreadInfo workerInfo{};
+@@ -2959,6 +3106,7 @@
+ #if defined(PLATFORM_VITA)
+     // Keep the closure alive until pthread_join. This is a native ARM stack,
+     // independent of the guest EE stack and the separate raster worker.
++    intro719::history={};
+     const bool gpuReady=ufeSceneOpen();
+     if(!gpuReady) {
+         vita_startup::diagnosticMarker("gxm-abort-start",1u);
+@@ -2992,7 +3140,13 @@
+ #endif
+
+ #if defined(PLATFORM_VITA)
+-    vita_startup::diagnosticMarker("showcase-route", 714u);
++    vita_startup::diagnosticMarker("showcase-route", 720u);
++    load718::bind(load718::display);
++    load718::Recorder metrics718;
++    intro719::Watch watch719;
++    intro719::Progress progress719;
++    progress719.id=uint32_t(sceKernelGetSystemTimeWide());
++    vita_startup::diagnosticMarker("progress719-id",progress719.id);
+     uint32_t nextProgressSecond = 15u;
+     constexpr std::array<uint32_t, 14> benchmarkTicks{120u, 240u, 360u, 450u, 460u, 600u, 750u, 836u, 900u, 1100u, 1350u, 1410u, 1750u, 2000u};
+     size_t nextBenchmarkTick = 0u;
+@@ -3099,9 +3253,19 @@
+         }
+         const uint32_t sampleMs=uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now()-probeStarted).count());
++        metrics718.sample(sampleMs,uint32_t(guestTick),uint32_t(inputProgress));
+         if (sampleManualKeys(controller.buttons,controllerResult>0,!benchmarkInput,sampleMs))
+         {
+             vita_startup::diagnosticMarker("manual-exit-chord",sampleMs);
++            requestStop();
++            break;
++        }
++        if(watch719.update(sampleMs,uint32_t(inputProgress)))
++        {
++            vita_startup::diagnosticMarker("intro-no-progress",uint32_t(inputProgress));
++            vita_startup::diagnosticMarker("intro-idle-ms",watch719.idle);
++            vita_startup::diagnosticMarker("intro-last-tick",uint32_t(guestTick));
++            vita_startup::diagnosticMarker("intro-last-pc",m_debugPc.load(std::memory_order_relaxed));
+             requestStop();
+             break;
+         }
+@@ -3203,9 +3367,9 @@
+         const auto second = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
+         if (second >= nextProgressSecond)
+         {
+-            const auto sample = [second](const char *metric, uint32_t value)
++            const auto sample = [second,&progress719](const char *metric, uint32_t value)
+             {
+-                vita_startup::diagnosticProgress(second, metric, value);
++                progress719.add(second,metric,value);
+             };
+             sample("gs-parallel", gs_stream::packets.load(std::memory_order_relaxed));
+             sample("gs-batches", gs_stream::pages.load(std::memory_order_relaxed));
+@@ -3257,6 +3421,15 @@
+             sample("mc-sync", vita_startup::memoryCardSyncCalls.load(std::memory_order_relaxed));
+             sample("mc-command", vita_startup::lastMemoryCardCommand.load(std::memory_order_relaxed));
+             sample("mc-result", vita_startup::lastMemoryCardResult.load(std::memory_order_relaxed));
++            sample("sync720-producer",worker720::state[0].load(std::memory_order_relaxed));
++            sample("sync720-consumer",worker720::state[1].load(std::memory_order_relaxed));
++            sample("sync720-bridge",worker720::state[2].load(std::memory_order_relaxed));
++            sample("sync720-graphics",worker720::state[3].load(std::memory_order_relaxed));
++            sample("sync720-retried",worker720::retried.load(std::memory_order_relaxed));
++            sample("sync720-signal-errors",worker720::missed.load(std::memory_order_relaxed));
++            sample("sync720-waits",worker720::waits.load(std::memory_order_relaxed));
++            sample("sync720-fallback",worker720::fallback.load(std::memory_order_relaxed));
++            progress719.flush(second);
+             const uint32_t period=second>=360u ? 120u : 30u;
+             nextProgressSecond = (second / period + 1u) * period;
+         }
+@@ -3353,11 +3526,37 @@
+
+     requestStop();
+ #if defined(PLATFORM_VITA)
++    vita_startup::diagnosticMarker("sync720-producer",worker720::state[0].load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-consumer",worker720::state[1].load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-bridge",worker720::state[2].load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-graphics",worker720::state[3].load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-retried",worker720::retried.load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-signal-errors",worker720::missed.load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-waits",worker720::waits.load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("sync720-fallback",worker720::fallback.load(std::memory_order_relaxed));
++    vita_startup::diagnosticMarker("progress719-groups",progress719.groups);
++    vita_startup::diagnosticMarker("progress719-errors",progress719.failures);
++    vita_startup::diagnosticMarker("progress719-us",progress719.totalUs);
++    vita_startup::diagnosticMarker("progress719-max-us",progress719.maxUs);
++    vita_startup::diagnosticMarker("load718-rows",metrics718.rows);
++    vita_startup::diagnosticMarker("load718-errors",metrics718.failures);
+     if (!workerError)
+     {
+         const int joinStatus = pthread_join(gameThread, nullptr);
+         if (!joinStatus)
++        {
+             vita_startup::diagnosticMarker("run-worker-joined");
++            const auto& hist=intro719::history;
++            vita_startup::diagnosticMarker("intro-calls",hist.calls);
++            vita_startup::diagnosticMarker("intro-valid",hist.ok);
++            if(hist.ok)
++            {
++                vita_startup::diagnosticMarker("intro-ref-reads",hist.reads);
++                vita_startup::diagnosticMarker("intro-ref-obj",hist.object);
++                vita_startup::diagnosticMarker("intro-ref-table",hist.table);
++                vita_startup::diagnosticMarker("intro-ref-target",hist.target);
++            }
++        }
+         else
+         {
+             // Do not destroy the captured runtime while the worker can access it.

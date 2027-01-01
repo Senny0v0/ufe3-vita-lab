@@ -9,13 +9,13 @@ Ultraman Fighting Evolution 3 · ウルトラマン Fighting Evolution 3 · 奥�
 | PS Vita 真机 | 标题、主菜单、选人、带贴图的 3D 登场 | 02.20 登场尾段约 **2.17 帧/秒**，本轮在正式交手前提前退出。02.23 调试版已安装，等待真机复测 |
 | 限速 Vita3K | 选人、开战、攻击与受击 | 02.23 复测完成 128 个对战步，约 **0.97 帧/秒**，测试脚本已跑完 |
 
-两个数值来自不同平台、不同场景，不能直接比较。目标是在正常游戏速度下每秒显示 30 张新画面。**真机完整对战尚未验证。**
+02.20 在首次有效 3D 绘制之前有约 5 秒达到了 **16.43 次更新/秒**。进入 3D 登场后，尾段降到 **2.17 次更新/秒**。两段都早于正式交手。目标是在正常游戏速度下每秒显示 30 张新画面。**真机完整对战尚未验证。**
 
-[实机与模拟器进度记录](PROGRESS.md) · [本地构建](BUILD.md) · [参与协作](CONTRIBUTING.md)
+[下载 02.20 源码与测试工具](https://github.com/Senny0v0/ufe3-vita-lab/releases/tag/r720-preview.1) · [实机与模拟器进度记录](PROGRESS.md) · [本地构建](BUILD.md) · [参与协作](CONTRIBUTING.md)
 
-On PS Vita, the title screen, menu, character selection and textured 3D entrances are visible. A full fight on hardware is still unverified. A capped Vita3K test completed a 128-step fight segment. **The public build recipe remains at 02.14.** The newer numbers describe local experiments.
+On PS Vita, the title screen, menu, character selection and textured 3D entrances are visible. A full fight on hardware is still unverified. A capped Vita3K test completed a 128-step fight segment. **The public source kit targets 02.20.** The 02.23 diagnostics are still local.
 
-本仓库的公开构建基线仍为 **02.14**，提供运行时补丁、构建脚本、GXM 代码和匿名化测量数据。02.20 和 02.23 是后续本地测试编号。请自备日版原盘和构建依赖。这里不提供游戏数据、转换后的游戏程序、掌机模块、安装包或存档。
+本仓库的公开构建基线已更新到 **02.20**，提供运行时补丁、构建脚本、GXM 代码和匿名化测量数据。02.23 仍在本地调试。请自备日版原盘和构建依赖。这里不提供游戏数据、转换后的游戏程序、掌机模块、安装包或存档。
 
 ## Contributors · 共创者
 
@@ -30,13 +30,19 @@ Senny0v0 leads the project and tests on PS Vita. GPT, through OpenAI Codex, help
 
 上游项目及其作者的贡献见[源码与许可说明](NOTICE.md)。
 
-## 公开构建基线 · 02.14
+## 公开构建基线 · 02.20
+
+- [线程与登场补丁](handoff-720.patch)将图形命令和完成通知分开，唤醒后重新确认工作进度。新增登场时的回调检查、停滞检测和合并写入的诊断记录。与 [02.14](https://github.com/Senny0v0/ufe3-vita-lab/releases/tag/r714-preview.1) 相比，模型、贴图、着色器和渲染分辨率保持不变。
 
 - [渲染器](ufe_gpu.c)使用 PSV 的 GXM 画符合条件的带贴图和深度的三角形。启动时验证清屏、深度、纹理和第二次读回，绘制失败会停止并记录。游戏的 EE 执行、VU1 计算、图形命令整理、部分特效和界面仍使用 CPU。
 - [原生接入补丁](native-gxm.patch)把同一场景中符合条件的绘制放进同一个深度缓冲，避免后绘制的背景盖掉角色。当前仍有背景缺口、光照、雾、透明边缘和纹理透视问题。几何变换和颜色回读仍需优化。
 - 测试脚本会尝试自动选人和开打。限速模拟器能走到手动输入阶段，约 60 个游戏步后自动退出。当前版本供开发测试，尚不适合正常游玩。
 
-### Vita3K GXM validation · 模拟器固定场景监测
+### 02.20 固定场景对照
+
+限速 Vita3K 两轮均完成第 1668 至 1795 步的对战段，分别用时 134.428 秒和 135.596 秒，约为每秒 0.952 和 0.944 步。两次都在第 1800 步交还手柄，在第 1860 步结束。结果落在 02.14 的波动范围内，暂时看不出稳定提速。[查看真机与模拟器的测量区间](PROGRESS.md)
+
+### Vita3K GXM validation · 02.14 历史对照
 
 | 测试条件或指标 | 首轮结果 |
 |---|---|
@@ -62,6 +68,7 @@ Run these offline checks with Python 3.10 or newer. They use the standard librar
 ~~~sh
 python -B test_gxm.py
 python -B test_analyze.py
+python -B intro_timing.py
 python -B analyze.py
 ~~~
 

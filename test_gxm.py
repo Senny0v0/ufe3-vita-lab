@@ -9,6 +9,8 @@ import unittest
 
 import build_gxm
 from clean_guest_capture import KEYS, TICKS, check_log
+from intro_timing import CAPPED_FIGHT_US, ENTRANCE_US, PRE_3D_MS, PRE_3D_UPDATES, summarize
+from link_gxm import guard_definitions
 from native_gxm import HERE, native
 
 
@@ -16,7 +18,8 @@ class Bundle(unittest.TestCase):
     def test_manifest(self):
         manifest = json.loads((HERE / "native.json").read_text(encoding="utf8"))
         self.assertEqual((manifest["base_count"], manifest["stage_count"]), (189, 190))
-        for patch, count in (("vita-runtime.patch", 26), ("battle-710.patch", 17), ("native-gxm.patch", 7)):
+        for patch, count in (("vita-runtime.patch", 26), ("battle-710.patch", 17),
+                             ("native-gxm.patch", 7), ("handoff-720.patch", 5)):
             data = (HERE / patch).read_bytes().replace(b"\r\n", b"\n")
             self.assertEqual(hashlib.sha256(data).hexdigest(), manifest[patch]["sha256"])
             text = data.decode("utf8")
@@ -40,11 +43,33 @@ class Bundle(unittest.TestCase):
         self.assertNotIn("__wrap_time(", changes)
         self.assertNotIn("VITA_VU_ACC_FAST", changes)
         self.assertEqual(len(build_gxm.MODULES), 5)
-        self.assertEqual((build_gxm.VERSION, build_gxm.TITLE_ID), ("02.14", "UFDR00001"))
+        self.assertEqual((build_gxm.VERSION, build_gxm.TITLE_ID), ("02.20", "UFDR00001"))
+
+    def test_handoff(self):
+        patch = (HERE / "handoff-720.patch").read_text(encoding="utf8")
+        self.assertCountEqual(re.findall(r"UFE_GUARD_WORD_(\d+)", patch), list("0123456"))
+        for marker in ('"showcase-route", 720u', "sceKernelSignalSema", "sceKernelWaitSema",
+                       "progress>=1330u && progress<1860u", "idle>=60000u", "dt<=5000u",
+                       "device-load718.tsv", "progress719.txt"):
+            self.assertIn(marker, patch)
+        with self.assertRaisesRegex(ValueError, "SLPS_254"):
+            guard_definitions(HERE / "README.md")
+
+    def test_measured_windows(self):
+        self.assertAlmostEqual(PRE_3D_UPDATES * 1000 / PRE_3D_MS, 16.426, places=3)
+        intro = summarize(ENTRANCE_US)
+        self.assertEqual((intro["updates"], intro["seconds"]), (60, 27.677652))
+        self.assertAlmostEqual(intro["updates_per_second"], 2.168, places=3)
+        self.assertEqual(intro["p95_ms"], 483.739)
+        self.assertEqual([round(128_000_000 / t, 3) for t in CAPPED_FIGHT_US], [0.952, 0.944])
+        for invalid in ([], [1, 0], [-1], [True], [0.5]):
+            with self.assertRaises(ValueError):
+                summarize(invalid)
 
     def test_gpu_required(self):
         manifest = json.loads((HERE / "native.json").read_text(encoding="utf8"))
-        self.assertEqual(build_gxm.VERSION, manifest["gxm_version"])
+        self.assertEqual(manifest["gxm_version"], "02.14")
+        self.assertEqual(build_gxm.VERSION, manifest["device_version"])
         file = "ps2xRuntime/include/runtime/gs/ufe_gpu.h"
         self.assertEqual(hashlib.sha256((HERE/"ufe_gpu.h").read_bytes().replace(b"\r\n",b"\n")).hexdigest(),
                          manifest["native-gxm.patch"]["files"][file][1])
