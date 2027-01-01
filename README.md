@@ -2,6 +2,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+**Experimental branch · GXM v2 (02.24).** See [build and capture instructions](BUILD.md#compare-on-hardware). The status, architecture and measurements below describe the earlier baseline. Hardware validation of v2 is pending.
+
 An experimental PS Vita port of the PS2 game *Ultraman Fighting Evolution 3* (`SLPS-25441`).
 
 The runtime uses [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) for static recompilation and native `sceGxm` for 3D rendering.

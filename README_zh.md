@@ -2,6 +2,8 @@
 
 [English](README.md) | [中文](README_zh.md)
 
+**实验分支 · GXM v2（02.24）**。请查看[构建和真机采集步骤](BUILD.md#compare-on-hardware)。下文是此前基线的进度和测量结果，v2 尚待真机验证。
+
 这是把 PS2 日版《奥特曼格斗进化 3》（奥斗 3，`SLPS-25441`）移植到 PS Vita 的实验项目。
 
 项目基于 [PS2Recomp](https://github.com/ran-j/PS2Recomp) 和 [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) 静态重编译，使用掌机原生 `sceGxm` 接口绘制 3D 场景。

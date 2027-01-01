@@ -1,0 +1,598 @@
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ #include "iop_emulator.h"
+ #include <cstdio>
+ #include <cstdlib>
+@@ -803,6 +804,7 @@
+
+     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
+     {
++    UFE_STAGE(EE);
+         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
+         const uint64_t iopCycles = total / 8u;
+         m_impl->eeCycleCarry = total % 8u;
+diff --git a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+--- a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
++++ b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
+@@ -1,3 +1,6 @@
++#ifdef UFE_PROFILE_STAGES
++#include "ufe_stages.h"
++#endif
+ #ifndef TEST_WORKER720
+ #include "load718.h"
+ #endif
+@@ -104,7 +107,11 @@
+             worker720::phase(worker720::consumer,2);
+             auto &page=w.ring[reading];
+             if (page.mode!=mode) {std::fesetround(page.mode);mode=page.mode;}
++#ifdef UFE_PROFILE_STAGES
++            { UFE_STAGE(GS); draw(page); }
++#else
+             draw(page);
++#endif
+             packets.fetch_add(page.count,std::memory_order_relaxed);
+             pages.fetch_add(1u,std::memory_order_relaxed);
+             reading=(reading+1u)%capacity;
+diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+--- a/ps2xRuntime/include/runtime/gs/gxm_scene.inc
++++ b/ps2xRuntime/include/runtime/gs/gxm_scene.inc
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ #include "load718.h"
+ #include "worker720.h"
+ // Private on-device experiment. This is a 3D layer, not a general GS replacement.
+@@ -97,14 +98,37 @@
+ };
+ struct Call {
+     unsigned first,image;
++#ifdef UFE_REFERENCE
+     GSDrawState state;
++#endif
+ };
+-struct Layer {
++// Producer fills this frame under the GS raster lock. VBlank swaps it
++// with the published packet. The display thread takes the matching packet
++// under picture.lock. Only the GXM owner reads the acquired packet.
++struct Packet {
++    std::vector<ImageData> images = std::vector<ImageData>(MaxImages);
++    std::vector<UfeGpuVertex> vertices;
++    std::vector<Call> calls;
++    Packet() { vertices.reserve(MaxFaces*3u); calls.reserve(MaxBatches); }
++    void swap(Packet &other) noexcept {
++        images.swap(other.images);
++        vertices.swap(other.vertices);
++        calls.swap(other.calls);
++    }
++};
++struct Layer : Packet {
+     pthread_t thread{};
+     worker720::GxmJob exchange;
+     bool created=false,active=false;
+     uint32_t samples[4]{};
+-    std::array<ImageData,MaxImages> images;
++#ifndef UFE_REFERENCE
++    Packet published, acquired;
++    const uint32_t *cpu = nullptr;
++    int width=0,height=0,dw=0,dh=0;
++#ifdef UFE_PROFILE_STAGES
++    uint32_t displayUs=0;
++#endif
++#endif
+     unsigned nimage=0,texels=0,last=MaxImages,fbp=UINT32_MAX;
+     unsigned clearTarget=UINT32_MAX,firstTick=0;
+     bool recording=false;
+@@ -114,16 +138,22 @@
+     std::atomic<unsigned> lastGood{0},lastPad{0};
+     uint32_t missingSince=0;
+     unsigned fightTicks=0;
+-    std::vector<UfeGpuVertex> vertices;
+-    std::vector<Call> calls;
++#ifdef UFE_REFERENCE
+     std::vector<uint32_t> pixels;
++#endif
+     uint32_t frames=0,facets=0,draws=0,failures=0;
+     SceUID log=-1;
+     void clearPackets() {
+         vertices.clear(); calls.clear();
+         nimage=texels=0; last=MaxImages; fbp=UINT32_MAX;
+     }
+-    int render() {
++    int renderGeometry() {
++#ifndef UFE_REFERENCE
++        const auto &vertices=acquired.vertices;
++        const auto &calls=acquired.calls;
++        const auto &images=acquired.images;
++        if(vertices.empty())return 0;
++#endif
+         worker720::phase(worker720::graphics,2);
+         int status=ufe_gpu_begin(0);
+         if (status) return status;
+@@ -137,16 +167,35 @@
+             if(status)break;
+         }
+         worker720::phase(worker720::graphics,4);
++#ifdef UFE_REFERENCE
+         int done=ufe_gpu_end(status?nullptr:pixels.data(),W);
++#else
++        int done=ufe_gpu_end();
++#endif
+         return status?status:done;
++    }
++    int render() {
++        int rc=renderGeometry();
++#ifndef UFE_REFERENCE
++#ifdef UFE_PROFILE_STAGES
++        const auto start=ufe_stage::now();
++#endif
++        if(!rc)rc=ufe_gpu_present(cpu,width,height,dw,dh);
++#ifdef UFE_PROFILE_STAGES
++        displayUs=ufe_stage::now()-start;
++#endif
++#endif
++        return rc;
+     }
+     static void* entry(void *opaque) {
+         load718::bind(load718::submit);
+         auto& l=*static_cast<Layer*>(opaque);
+         int rc=ufe_gpu_init(W,H);
++#ifdef UFE_REFERENCE
+         if(!rc) {
+             for(int k=0;k<3;++k) { rc=ufe_gpu_probe(l.samples); if(rc!=UFE_GPU_ERR_READBACK)break; }
+         }
++#endif
+         l.exchange.initialize(rc);
+         while(!rc && l.exchange.take())l.exchange.completed(l.render());
+         worker720::phase(worker720::graphics,5);
+@@ -154,8 +203,9 @@
+         return nullptr;
+     }
+     void open() {
+-        pixels.resize(W*H); vertices.reserve(MaxFaces*3u);
+-        calls.reserve(MaxBatches);
++#ifdef UFE_REFERENCE
++        pixels.resize(W*H);
++#endif
+         pthread_attr_t attr;
+         int err=pthread_attr_init(&attr);
+         if(!err) {
+@@ -166,15 +216,21 @@
+         if(err) { mark("gxm-thread-failed",uint32_t(err));return; }
+         created=true;
+         const int result=exchange.startup();
++#ifdef UFE_REFERENCE
+         mark("gxm-probe",uint32_t(result));
+         for(unsigned i=0;i<4;++i){
+             char k[24];std::snprintf(k,sizeof(k),"gxm-sample-%u",i);mark(k,samples[i]);
+         }
++#else
++        mark("gxm-v2-init",uint32_t(result));
++#endif
+         if(result)return;
+         active=true;
++#ifdef UFE_REFERENCE
+         log=sceIoOpen("ux0:data/UFDR00001/gxm-stats.tsv",SCE_O_WRONLY|SCE_O_CREAT|SCE_O_TRUNC,0666);
+         const char head[]="tick\tfbp\tfaces\tdraws\ttextures\ttexels\tgxm_us\tmerge_us\tcovered\tresult\n";
+         if(log>=0)sceIoWrite(log,head,sizeof(head)-1);
++#endif
+     }
+     void close() {
+         if(created) {
+@@ -229,12 +285,18 @@
+         UfeGpuVertex dst[3];
+         for(unsigned i=0;i<3;++i){
+             dst[i]=project(batch.vertices[i],s);
++#ifdef UFE_REFERENCE
+             const auto& v=dst[i];
+             if(!(std::fabs(v.u)<65536.f&&std::fabs(v.v)<65536.f&&v.z>=0.f&&v.z<=1.f))return false;
++#endif
+         }
+         if(calls.empty()) {fbp=s.context.frame.fbp; firstTick=tick.load(std::memory_order_relaxed);}
+         if(calls.empty() || calls.back().image!=unsigned(ix))
++#ifdef UFE_REFERENCE
+             calls.push_back({unsigned(vertices.size()),unsigned(ix),s});
++#else
++            calls.push_back({unsigned(vertices.size()),unsigned(ix)});
++#endif
+         vertices.insert(vertices.end(),dst,dst+3);
+         return true;
+     }
+@@ -246,14 +308,42 @@
+         recording=false;
+         clearPackets();
+     }
++#ifndef UFE_REFERENCE
++    void resolve() {
++        // A packet owns the decoded texture bytes. No GPU-to-GS copy is
++        // needed at a CLUT change, sprite draw, transfer or read barrier.
++        if(!vertices.empty()) {
++            if(!frames)mark("gxm-first-tick",firstTick);
++            ++frames; facets+=unsigned(vertices.size()/3u); draws+=unsigned(calls.size());
++            if(firstTick>=1668u && firstTick<1796u)++fightTicks;
++        }
++        swap(published);
++        clearPackets();
++    }
++    int show(const uint32_t *rgba,int w,int h,int dstW,int dstH) {
++        cpu=rgba; width=w; height=h; dw=dstW; dh=dstH;
++#ifdef UFE_PROFILE_STAGES
++        ufe_stage::Scope job(ufe_stage::Submit);
++#endif
++        // The worker acknowledges command encoding. GPU retirement is
++        // asynchronous and only constrains the next reuse of that slot.
++        int rc=exchange.submit();
++#ifdef UFE_PROFILE_STAGES
++        job.finish(displayUs);
++#endif
++        if(rc)bad.store(rc,std::memory_order_release);
++        return rc;
++    }
++#else
+     void resolve(uint8_t *vram) {
+         if(vertices.empty())return;
+         int rc=0; unsigned touched=0;
+         auto before=Clock::now();
+-        rc=exchange.submit();
++        { UFE_STAGE(Submit); rc=exchange.submit(); }
+         const auto submitUs=elapsed(before);
+         before=Clock::now();
+         if(!rc) {
++            UFE_STAGE(Merge);
+             uint8_t* frame=vram+fbp*8192u;
+             for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x) {
+                 const uint32_t px=pixels[y*W+x];
+@@ -284,6 +374,7 @@
+         }
+         if(rc)fail(rc);else clearPackets();
+     }
++#endif
+ };
+ static Layer *live=nullptr;
+ static void depthClear(unsigned fbp) {
+@@ -305,6 +396,7 @@
+     using namespace ufe_layer;
+     auto *p=live;
+     if(!p||p->bad.load(std::memory_order_acquire))return false;
++#ifdef UFE_REFERENCE
+     const auto current=tick.load(std::memory_order_acquire);
+     auto good=p->lastPad.load(std::memory_order_acquire);
+     const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
+@@ -321,6 +413,7 @@
+             return false;
+         }
+     } else p->missingSince=0;
++#endif
+     return true;
+ }
+ extern "C" void ufeSceneClose(){
+@@ -330,5 +423,19 @@
+ void GSCpuBackend::ResolveGxmUnlocked()
+ {
+     auto* p=ufe_layer::live;
++#ifdef UFE_REFERENCE
+     if(p)p->resolve(m_vram);
+-}
++#else
++    if(p)p->invalidateImages();
++#endif
++}
++#ifndef UFE_REFERENCE
++extern "C" void ufeSceneAcquire() {
++    auto *p=ufe_layer::live;
++    if(p)p->published.swap(p->acquired);
++}
++extern "C" int ufeSceneShow(const uint32_t *rgba,int w,int h,int dw,int dh) {
++    auto *p=ufe_layer::live;
++    return p ? p->show(rgba,w,h,dw,dh) : UFE_GPU_ERR_STATE;
++}
++#endif
+diff --git a/ps2xRuntime/include/runtime/gs/ufe_gpu.h b/ps2xRuntime/include/runtime/gs/ufe_gpu.h
+--- a/ps2xRuntime/include/runtime/gs/ufe_gpu.h
++++ b/ps2xRuntime/include/runtime/gs/ufe_gpu.h
+@@ -7,7 +7,7 @@
+ extern "C" {
+ #endif
+
+-/* Single owner, single thread, no display takeover. Pixel order in RAM is RGBA.
++/* Single GXM owner. Display swaps execute on the GXM callback thread. Pixel order in RAM is RGBA.
+  * Positions are in top-left-origin framebuffer pixels. Larger z (0..1) is nearer.
+  * Input triangles are independent. Texture coordinates are normalized. */
+ typedef struct UfeGpuVertex {
+@@ -48,12 +48,22 @@
+  * that pointer before end. Vertices may be reused immediately after draw. */
+ int ufe_gpu_draw(const UfeGpuVertex *vertices, unsigned count,
+                  const uint32_t *texture, int tw, int th, unsigned flags);
+-/* Synchronous. pixels may be NULL to finish and discard. A failed draw
+- * prevents any partial result from being copied to the destination. */
++
++#ifdef UFE_REFERENCE
+ int ufe_gpu_end(uint32_t *pixels, int stride_pixels);
+-/* Optional after init. Probes actual clear, Z-order, texture and a second
+- * scene. Four samples in that order, no filesystem accesses or screen flips. */
+ int ufe_gpu_probe(uint32_t samples[4]);
++#else
++/* Finish command encoding only. The next present consumes this scene. */
++int ufe_gpu_end(void);
++/* CPU fallback is tightly packed, RGBA, 640 pixels per row. */
++/* Stage active rows from the VBlank latch before submitting a display job.
++ * Only the display producer and its synchronous worker touch these masks. */
++void ufe_gpu_stage_cpu(void *shadow, const void *src, unsigned rows);
++unsigned ufe_gpu_upload_bytes(void);
++int ufe_gpu_present(const uint32_t *cpu, int width, int height, int dw, int dh);
++int ufeSceneShow(const uint32_t *cpu, int width, int height, int dw, int dh);
++void ufeSceneAcquire(void);
++#endif
+ void ufe_gpu_shutdown(void);
+
+ #ifdef __cplusplus
+diff --git a/ps2xRuntime/include/worker720.h b/ps2xRuntime/include/worker720.h
+--- a/ps2xRuntime/include/worker720.h
++++ b/ps2xRuntime/include/worker720.h
+@@ -42,7 +42,7 @@
+     }
+ };
+ // One job in flight. The existing raster lock protects the submitting end.
+-// Do not release image storage until the draw thread has completed readback.
++// Do not release CPU image storage until the draw thread acknowledges it.
+ struct GxmJob {
+     Event ready{"ufe720gpu"},done{"ufe720reply"};
+     std::atomic<bool> initialized{false},stop{false},job{false};
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -2302,10 +2302,15 @@
+     m_texturePageCache.Invalidate();
+ }
+
+-void GSCpuBackend::Sync(GSSyncReason)
++void GSCpuBackend::Sync(GSSyncReason reason)
+ {
+     std::lock_guard<std::mutex> gpuLock(m_mutex);
++#ifdef UFE_REFERENCE
+     ResolveGxmUnlocked();
++#else
++    if (reason == GSSyncReason::Presentation && ufe_layer::live)
++        ufe_layer::live->resolve();
++#endif
+     // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
+ }
+
+@@ -3002,15 +3007,22 @@
+     if (auto* pass=ufe_layer::live; pass) {
+         if (pass->bad.load(std::memory_order_relaxed)) return;
+         if (!pass->recording) {
++#ifdef UFE_REFERENCE
+             const unsigned idx=ufe_layer::tick.load(std::memory_order_relaxed);
+             if(idx>=1668u && idx<1796u && ufe_layer::opaque(batch.state)) {pass->fail(-112);return;}
++#endif
+         } else if (batch.state.context.frame.fbp!=pass->clearTarget) {
+             ResolveGxmUnlocked();
+             pass->recording=false;
+         } else if (m_vram && m_vramSize>=GSMem::MEMORY_SIZE && ufe_layer::opaque(batch.state)) {
+             if (pass->push(batch,m_vram,m_texturePageCache,m_clut)) return;
+             // Never overrun a frame arena or leave unsubmitted geometry pending.
++#ifdef UFE_REFERENCE
+             pass->fail(-111);return;
++#else
++            // An arena overflow uses the CPU rasterizer for this primitive.
++            pass->recording=false;
++#endif
+         } else if(batch.state.context.zbuf.zmask && !pass->vertices.empty()) {
+             ResolveGxmUnlocked();
+         }
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1,3 +1,5 @@
++#include "runtime/gs/ufe_gpu.h"
++#include "ufe_stages.h"
+ #include <map>
+ #include <cstdlib>
+ #include "runtime/gs/gs_frontend.h"
+@@ -632,7 +634,12 @@
+         const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+         if (packedRowBytes == sourceRowBytes && outPixels.size() <= m_hostPresentationFrame.size())
+         {
+-            std::memcpy(outPixels.data(), m_hostPresentationFrame.data(), outPixels.size());
++#ifndef UFE_REFERENCE
++            if (outWidth==640u && outHeight<=512u)
++                ufe_gpu_stage_cpu(outPixels.data(),m_hostPresentationFrame.data(),outHeight);
++            else
++#endif
++                std::memcpy(outPixels.data(), m_hostPresentationFrame.data(), outPixels.size());
+             return true;
+         }
+         for (uint32_t y = 0; y < outHeight; ++y)
+@@ -664,6 +671,7 @@
+
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    UFE_STAGE(GS);
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+@@ -842,6 +850,7 @@
+
+ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    UFE_STAGE(GS);
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16u || !m_backend)
+         return false;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ extern "C" void ufeSceneTick(unsigned);
+ #include "runtime/ee_scheduler.h"
+ #include "ps2x/iop/iop_subsystem.h"
+@@ -337,6 +338,7 @@
+
+ void EeScheduler::run()
+ {
++    UFE_STAGE(EE);
+     assertExecutor();
+     m_running.store(true, std::memory_order_release);
+
+@@ -360,7 +362,7 @@
+ #if defined(PLATFORM_VITA)
+                 const auto idleStarted = std::chrono::steady_clock::now();
+ #endif
+-                waitForEvent();
++                { UFE_STAGE(Idle); waitForEvent(); }
+ #if defined(PLATFORM_VITA)
+                 const auto idleUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - idleStarted).count();
+@@ -2167,6 +2169,7 @@
+             std::memcpy(&scene, m_rdram + 0x0042ab5cu, sizeof(scene));
+             vita_startup::guestScene.store(scene, std::memory_order_relaxed);
+             extern void publishGuestPicture(PS2Runtime &, uint64_t, uint32_t);
++            UFE_STAGE(GS);
+             publishGuestPicture(m_runtime, m_vsyncTick, scene);
+         }
+ #endif
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ #include "runtime/gs/gs_path1_queue.h"
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/ps2_vu1.h"
+@@ -2237,6 +2238,7 @@
+
+ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
+ {
++    UFE_STAGE(GS);
+     const bool freePath=pathId==GifPathId::Path1 && drainImmediately && m_gifArbiter && m_gifArbiter->empty();
+     if (gs_stream::Session::submit(m_gifArbiter,freePath,data,sizeBytes)) return;
+     if (!data || sizeBytes < 16)
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,3 +1,5 @@
++#include "ufe_stages.h"
++#include "runtime/gs/ufe_gpu.h"
+ #include "load718.h"
+ #include "worker720.h"
+ // Entrance diagnostics introduced in 02.19. Included only by the runtime translation unit.
+@@ -10,7 +12,7 @@
+     uint32_t site, target, fallthrough, ra, object, arg, type, table, slot, stack, polls;
+     bool indirect;
+ };
+-enum class Decision : unsigned { untouched, once, repeat, context, code, object, callback, stack };
++enum class Decision : unsigned { untouched, once, repeat, context, code, object, callback, stack, translation, previous, parent, nextLink };
+ inline uint32_t word(const uint8_t* data,uint32_t offset) {
+     uint32_t out;
+     std::memcpy(&out,data+offset,sizeof(out));
+@@ -20,7 +22,10 @@
+     // Only ordinary aligned EE main memory, no peripheral reads, aliases or wrapped offsets.
+     return addr>=0x10000u && !(addr&3u) && addr<size && bytes<=size-addr;
+ }
+-inline Decision examine(const Call& c,const uint8_t *ram,uint32_t size,bool used) {
++constexpr uint32_t emptyAlias=0x20000000u;
++struct Prior { uint32_t reads,object,table,target; };
++inline Decision examine(const Call& c,const uint8_t *ram,uint32_t size,bool used,
++                        Prior prev, uint32_t physicalSlot) {
+     if(!c.indirect || c.site!=caller || c.target!=0u || c.polls<1540u || c.polls>1550u)
+         return Decision::untouched;
+     if(used)return Decision::repeat;
+@@ -33,6 +38,26 @@
+        word(ram,resume+8u)!=UFE_GUARD_WORD_6) return Decision::code;
+     if(!valid(size,c.object,20u) || ram[c.object+19u]!=0 || word(ram,c.object)!=c.table)
+         return Decision::object;
++    // This particular uncached EE mirror was observed in the entrance
++    // on hardware. Validate the translated slot, predecessor and caller.
++    // Never supply another object's function or rewrite the object table.
++    if(c.table==emptyAlias) {
++        if(size!=0x02000000u || physicalSlot!=4u)return Decision::translation;
++        if(word(ram,physicalSlot)!=0u)return Decision::callback;
++        if(prev.reads!=c.polls || prev.object!=c.object+0x80u ||
++           !valid(size,prev.object,20u) || prev.table!=0x00479e00u ||
++           prev.target!=0x003ad258u || !valid(size,prev.table,8u) ||
++           word(ram,prev.table+4u)!=prev.target)return Decision::previous;
++        if(!valid(size,c.stack,16u) || (c.stack&7u))return Decision::stack;
++        if(word(ram,c.stack+8u)!=0x0020efd8u ||
++           word(ram,0x0020efd0u)!=UFE_GUARD_WORD_7 ||
++           word(ram,0x0020efd4u)!=UFE_GUARD_WORD_8 ||
++           word(ram,0x0020efd8u)!=UFE_GUARD_WORD_9)return Decision::parent;
++        const uint32_t next=word(ram,c.stack);
++        if(next && (next==c.object || next==prev.object || !valid(size,next,20u)))
++            return Decision::nextLink;
++        return Decision::once;
++    }
+     if(c.table && !valid(size,c.table,8u))return Decision::callback;
+     if(word(ram,c.table+4u)!=0u)return Decision::callback;
+     if(!valid(size,c.stack,16u) || (c.stack&7u) ||
+@@ -571,8 +596,14 @@
+     uint32_t width = 0u;
+     uint32_t height = 0u;
+     uint32_t displayFbp = 0u;
++    UFE_STAGE(Display);
+     uint32_t sourceFbp = 0u;
+     bool usedPreferredDisplaySource = false;
++#ifndef UFE_REFERENCE
++    // The EE publishes both layers while holding picture.lock. Acquire only
++    // on a new tick, and before dropping the corresponding pixel latch.
++    ufeSceneAcquire();
++#endif
+     if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
+                                                    width,
+                                                    height,
+@@ -1997,7 +2028,12 @@
+             const intro719::Call c{sourcePc,targetPc,fallthroughPc,getRegU32(ctx,31),
+                 getRegU32(ctx,16),getRegU32(ctx,4),getRegU32(ctx,5),getRegU32(ctx,14),
+                 getRegU32(ctx,15),getRegU32(ctx,29),polls,true};
+-            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,h.used);
++            const uint32_t slotPhysical=c.table==intro719::emptyAlias
++                ? m_memory.translateAddress(c.table+4u) : UINT32_MAX;
++            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,h.used,
++                {h.reads,h.object,h.table,h.target},slotPhysical);
++            if(c.table==intro719::emptyAlias)
++                vita_startup::diagnosticMarker("intro-alias-offset",slotPhysical);
+             const bool once=decision==intro719::Decision::once;
+             if(!h.used)
+             {
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ #include <string>
+ #include <algorithm>
+ #include "runtime/ps2_vu1.h"
+@@ -379,6 +380,7 @@
+
+ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
++    UFE_STAGE(VIF);
+     if (sizeBytes == 0u)
+         return;
+     gs_stream::Window rasterWindow;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1,3 +1,4 @@
++#include "ufe_stages.h"
+ #include <string>
+ #include "runtime/ps2_vu1.h"
+ #include "runtime/vu_replay.h"
+@@ -1989,6 +1990,7 @@
+                              uint32_t startPC, uint32_t top, uint32_t itop,
+                              uint32_t maxCycles)
+ {
++    UFE_STAGE(VIF);
+     resetScheduler();
+     m_state.pc = startPC & microAddressMask();
+     m_state.ebit = false;
+@@ -2223,6 +2225,7 @@
+                          uint8_t *vuData, uint32_t dataSize,
+                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
+ {
++    UFE_STAGE(VIF);
+     m_activeVuData = vuData;
+     m_activeVuDataSize = dataSize;
+     m_activeGs = &gs;

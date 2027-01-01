@@ -1,8 +1,10 @@
-# Build the PS Vita 02.20 test runtime · 真机构建
+# Build the experimental native GXM v2 runtime · 真机构建
 
 Start in the **repository root**. For the offline checks, use [Quick start](README.md#quick-start). To replay the patches, use the two pinned checkouts below. A full build also requires your own Japanese release, locally captured VU1 inputs, VitaSDK, libvita2d and five local runtime modules. Keep all generated files outside this repository.
 
-这里提供 **02.20 真机测试版的运行时差分与构建工具**。目标是复现这一版的代码和控制流程。这条路线要求 PSV 的 GXM 通过启动自检。对战中符合条件的纹理和深度三角形交给 GPU。CPU 仍负责 EE 静态重编译代码、VU1 预编译代码、图形命令、部分效果和 HUD。渲染器使用 640×224 目标。透视、光照、雾效和透明边缘的结果仍有差异，不能保证所有角色和地图正确。GXM 检查失败会记录并结束测试。
+Branch `exp/native-gxm-v2` starts at `319af0a`. The package version is **02.24**. Only the reference option retains the synchronous 02.20 rendering path and startup readback probe. The public 02.20 measurements do not describe this experiment.
+
+本分支的默认构建使用 GXM 绘制、合成和缩放。对照版保留原有读回和 CPU 合成，用于同机比较。实测帧率需要在掌机上重新采集。
 
 ## Check the source layers · 源码验证
 
@@ -25,18 +27,18 @@ python -B tools/analyze.py
 Use the checkout commands in [step 1](docs/clean_guest.md) to set `game` and `work`. You can stop after checking out both revisions for a source-only replay. If you already have them, point `game` at your ufe3-recomp checkout and set `work` to a separate private directory. Run this command from the lab root.
 
 ```bash
-python3 -B tools/native_gxm.py --root "$game" --work "$work/arm-gxm-720"
+python3 -B tools/native_gxm.py --root "$game" --work "$work/arm-gxm-v2"
 ```
 
-`$work` 为私有工作区，`$game` 和 `$work/arm-gxm-720` 应为分开的目录。首次使用新目录，之后可重用同一个已校验目录。不要把这些目录放进公开仓库。
+`$work` 为私有工作区，`$game` 和 `$work/arm-gxm-v2` 应为分开的目录。首次使用新目录，之后可重用同一个已校验目录。不要把这些目录放进公开仓库。
 
 ### Patch order and working directories
 
 [tools/native_gxm.py](tools/native_gxm.py) invokes `git apply --check` before each application. Each patch path starts at the **PS2Recomp source root**, with `ps2xRuntime/` and `ps2xIOP/` as siblings. Keep the paths inside the diffs unchanged.
 
 1. The tool extracts pinned native sources to a temporary `native/` tree. It applies the selected parts of the upstream `$game/patches/ps2recomp.patch` there, then [vita-runtime.patch](patches/vita-runtime.patch).
-2. It copies the selected files into a separate temporary `profile/` tree with the same relative paths. There it applies [battle-710.patch](patches/battle-710.patch), [native-gxm.patch](patches/native-gxm.patch) and [handoff-720.patch](patches/handoff-720.patch), in that order.
-3. Once the fingerprints match [tools/native.json](tools/native.json), the two trees become `$work/arm-gxm-720/native` and `$work/arm-gxm-720/profile/source`. Do not apply the patches again in these directories or in the lab checkout.
+2. It copies the selected files into a separate temporary `profile/` tree with the same relative paths. There it applies [battle-710.patch](patches/battle-710.patch), [native-gxm.patch](patches/native-gxm.patch), [handoff-720.patch](patches/handoff-720.patch) and [native-gxm-v2.patch](patches/native-gxm-v2.patch), in that order.
+3. Once the fingerprints match [tools/native.json](tools/native.json), the two trees become `$work/arm-gxm-v2/native` and `$work/arm-gxm-v2/profile/source`. Do not apply the patches again in these directories or in the lab checkout.
 
 | 文件 | 检查内容 |
 | --- | --- |
@@ -45,7 +47,8 @@ python3 -B tools/native_gxm.py --root "$game" --work "$work/arm-gxm-720"
 | [battle-710.patch](patches/battle-710.patch) | 12 个 C++ 文件和 5 个头文件，包含对战输入、工作线程、绘图、IPU 和 VU1 运行时优化 |
 | [native-gxm.patch](patches/native-gxm.patch) | 在 710 中间层上加入 02.14 的 GXM 对战绘制、渲染校验和按键进度保护 |
 | [handoff-720.patch](patches/handoff-720.patch) | 在 02.14 层上改动 5 个文件，更新线程唤醒、回调检查、停滞检测和诊断记录。最终覆盖层共 12 个 C++ 文件和 9 个头文件或包含文件 |
-| [ufe_gpu.c](src/ufe_gpu.c) 和 [build_gpu.py](tools/build_gpu.py) | GXM 离屏绘制及本地着色器构建。运行前验证清屏、深度和纹理 |
+| [native-gxm-v2.patch](patches/native-gxm-v2.patch) | 在 02.20 后加入三缓冲提交、按帧配对、分段计时和对照模式。 |
+| [ufe_gpu.c](src/ufe_gpu.c) 和 [build_gpu.py](tools/build_gpu.py) | GXM 离屏绘制及本地着色器构建。对照版运行前验证清屏、深度和纹理 |
 | [native.json](tools/native.json) | 每个目标的补丁前后 SHA-256 和各层目录摘要。新增文件的原摘要为 `null`。文本使用 LF，旧头文件末尾多余的孤立回车已忽略 |
 | [display.cpp](src/display.cpp) 和 [manual_keys.h](src/manual_keys.h) | 直接显示、手柄采样及按键短按保留。省去实验室限速、预览和录像分支 |
 | [build_gxm.py](tools/build_gxm.py) 和 [link_gxm.py](tools/link_gxm.py) | ARM 构建、替换原生对象、VU1 生成和链接、本地打包及归档校验 |
@@ -57,8 +60,10 @@ After replay, use a host C++20 compiler to test FIFO ordering and GPU mailbox co
 如需独立验证线程交接，在本目录重放补丁后使用支持 C++20 的主机编译器运行合成测试。它会模拟信号丢失、合并、超时与事件不可用，检查队列顺序、同步屏障和返回值。测试不需要掌机。
 
 ```bash
-g++ -std=c++20 -O2 -pthread -I"$work/arm-gxm-720/profile/source/ps2xRuntime/include" src/test_worker720.cpp -o "$work/worker720-test"
+g++ -std=c++20 -O2 -pthread -I"$work/arm-gxm-v2/profile/source/ps2xRuntime/include" src/test_worker720.cpp -o "$work/worker720-test"
 "$work/worker720-test"
+g++ -std=c++20 -O2 -pthread src/test_stages.cpp -o "$work/test-stages"
+"$work/test-stages"
 ```
 
 ## Local ARM build · 从自备原盘构建
@@ -74,19 +79,84 @@ Tested dependencies include ARM GCC 15.2.0, CMake 3.28.3, Ninja 1.11.1, sse2neon
 5. 先核对配置，再执行完整构建。两个超大函数单独以 ARM 模式串行编译。建议首次运行保留 `--jobs 1`，相同命令支持重用已完成的 Ninja 对象。
 
 ```bash
-python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-720" \
+python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-v2" \
   --sdk "$VITASDK" --sse2neon "$SSE2NEON" --configure-only
 
-python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-720" \
+python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-v2" \
   --sdk "$VITASDK" --sse2neon "$SSE2NEON" \
   --capture "$work/capture/vu1_capture" --modules "$VITA_MODULES" --jobs 1
 ```
 
-编译前会校验自备的 `SLPS_254.41`，并在本地读取登场回调检查所需的 7 个比对值。输入或片段校验失败时会停止构建。
+编译前会校验自备的 `SLPS_254.41`，并在本地读取登场回调检查所需的 10 个比对值。输入或片段校验失败时会停止构建。
 
 先生成 01.18 基线，再按 02.20 的编译方式把 12 个对象替换到两个静态库。其余翻译单元继续使用基线头文件。VU1 构建依次应用 FIFO、事件延迟结算、FMAC 合并和标量浮点优化。链接器检查手柄、线程、显示和 VU1 入口，拒绝带有限速器或固定日历的可执行文件。重新预链接 ERX 后须与原始本地输出逐文件一致。
 
-最终输出在 `$work/arm-gxm-720/device/ps2EntryRunner-r6-startup96-direct-battle720.vpk`。脚本核对 66 个归档成员，包括 1 个 SELF、1 个 SFO、5 个本地模块和 59 个 ERX。此包包含用户本地生成的内容，只在私有工作区保存。工具不会自动上传、安装或启动。
+### Compare on hardware
+
+Run from the lab root after preparing the environment and private inputs above. The v2 directory must be separate from existing 02.20 builds. Each option writes a different directory under `device/` and checks all 66 private package members.
+
+```bash
+v2="$work/arm-gxm-v2"
+args=(--root "$game" --work "$v2" --sdk "$VITASDK" --sse2neon "$SSE2NEON"
+      --modules "$VITA_MODULES" --capture "$work/capture/vu1_capture" --jobs 1)
+python3 -B tools/build_gxm.py "${args[@]}" --reference
+python3 -B tools/build_gxm.py "${args[@]}" --profile-stages
+python3 -B tools/build_gxm.py "${args[@]}"
+```
+
+| Directory | Defines | Renderer | Stage log |
+|---|---|---|---|
+| `reference` | `UFE_REFERENCE`, `UFE_PROFILE_STAGES` | Synchronous comparison with CPU merge and scaling | `stages-reference.tsv` |
+| `profile` | `UFE_PROFILE_STAGES` | Native v2 | `stages-v2.tsv` |
+| `fast` | Neither | Native v2 without stage counters | None |
+
+Both renderers use the same one-time entrance check. On a null call through the observed uncached RAM mirror, the runtime checks address translation, the previous valid object, caller, stack and next link. It can resume at the existing return sequence once. Other invalid calls still stop the run. This covers one recorded failure pattern. The cause of the invalid callback remains unknown.
+
+All three packages share title ID `UFDR00001`. Keep your prior installer for rollback. Install only one at a time. Use VitaShell FTP on your local network and set `VITA` to the IP shown by VitaShell. Repeat the following for `mode=reference`, `mode=profile` and finally `mode=fast` if desired.
+
+```bash
+mode=reference
+curl -fS -T "$v2/device/$mode/ufe3-gxm-v2.vpk" "ftp://${VITA}:1337/ux0:/vpk/ufe3-v2-$mode.vpk"
+```
+
+Stop FTP, install the selected VPK and run the same scripted route with the same clock settings. Let the app exit normally to flush the final window. Restart FTP and download the report before the next launch.
+
+```bash
+case "$mode" in
+  reference) log=stages-reference.tsv ;;
+  profile)   log=stages-v2.tsv ;;
+  fast)      log= ;;
+esac
+if [ -n "$log" ]; then
+  curl -fS "ftp://${VITA}:1337/ux0:/data/UFDR00001/$log" -o "$work/$log"
+  tail -n 12 "$work/$log"
+fi
+```
+
+After both runs, inspect the two windows containing the same guest tick. Use 1520 for entrance or 1700 if both runs reach the fight. Check the printed ranges before comparing. A window can include ticks with no geometry.
+
+```bash
+python3 -B tools/stage_report.py --tick 1520 "$work/stages-reference.tsv" "$work/stages-v2.tsv"
+```
+
+Each report groups 60 distinct presentation ticks, with an additional partial window on clean exit. Each row contains the first and last tick, sample count, skipped ticks, stage, median and nearest-rank P95 in microseconds. Compare like-for-like windows, especially near 3D entrance. Gaps accumulate work across multiple ticks. Repeated polls of the same tick do not create zero samples.
+
+| Stage | Measured work |
+|---|---|
+| `ee` | EE scheduler, guest execution and IOP cycles, excluding scheduler idle and nested spans |
+| `vif_vu` | VIF1 unpack and VU1 execution, including AOT and fallback |
+| `gs` | GIF submission, parsing, raster worker batches, projection, texture preparation and CPU frame latch |
+| `gxm` | Mailbox latency and command encoding including geometry-slot waits. The reference includes finish and readback |
+| `merge` | CPU GS VRAM merge. This code is absent in v2, so zero is expected |
+| `display` | CPU layer staging, scaling, compositing commands and presentation submission, including UI-only slot waits |
+
+Nested timers are exclusive on each thread. Stages from different threads can overlap. Display queue callbacks and actual GPU execution are asynchronous. Summing stage medians cannot predict FPS or GPU occupancy. The 30 FPS wall-time budget is 33.33 ms per distinct displayed update. Profile-mode `frames.tsv` counts queued frames and does not prove visible image changes.
+
+### Native presentation path
+
+The GS producer snapshots texture content as it batches. At presentation it swaps the packet under the raster lock. The display thread takes the corresponding packet under the same picture lock as the CPU image. If it falls behind, both layers of an older picture can be skipped together. A single GXM owner accepts submitted CPU data and queues rendering without waiting for the GPU to finish each scene.
+
+Each of three slots owns mapped vertices, indices, decoded texture storage, color, depth, CPU fallback texture and scanout buffer. Fragment notifications retire input storage. Display sync objects protect scanout. The CPU compares 16-row bands in cached RAM and accumulates damage separately per slot. The display pass draws the fallback layer and then the textured 3D surface over it. CPU HUD elements can be occluded. Effects reading GS VRAM cannot see the GPU layer. The former 560 KiB readback is absent. A completely changed 640 × 224 CPU layer can still require a 560 KiB upload.
 
 ## Device behavior · 真机行为
 
@@ -96,10 +166,10 @@ The application ID is `UFDR00001`. Installing a new private build uses the same 
 - 系统向 ARM 游戏工作线程申请 1 MiB 栈。能查询实际大小时，若低于请求值，工作线程会记录短栈并结束。无法取得大小时会留下单独的诊断标记。
 - 程序尝试自动进入对战，游戏时钟和手柄读取进度均到 1800 后交给手柄，均到 1860 后停止。控制区间只有约 60 个游戏步。实际时长取决于运行速度。最长运行 3200 秒，按住 L、R、START、SELECT 四键约 2 秒可请求退出。
 - 输入进度在第 1330 至 1859 步时，若连续 60 秒没有推进，程序会请求退出。单次超过 5 秒的采样间隔不计入停滞时间。遇到未通过检查的空回调也会请求退出。真机测试中出现过登场末尾提前退出。
-- 本地诊断位于 `ux0:data/UFDR00001/`，其中包括 `boot.log`、`frames.tsv`、`display.tsv`、`gxm-stats.tsv`、`device-load718.tsv`、`progress719.txt` 和沿用基线命名的 `r618-xx` 标记目录。调试时保留自己的原始记录，仅分享清理过的汇总数据。
+- 各模式的诊断文件有所不同。对照版的本地诊断位于 `ux0:data/UFDR00001/`，其中包括 `boot.log`、`frames.tsv`、`display.tsv`、`gxm-stats.tsv`、`device-load718.tsv`、`progress719.txt` 和沿用基线命名的 `r618-xx` 标记目录。调试时保留自己的原始记录，仅分享清理过的汇总数据。
 
 ## Verification scope · 验证范围
 
-The local reproduction reused baseline ARM and VU1 objects. After normalizing one embedded diagnostic source path, all 12 rebuilt objects, the final ELF and all 66 package entries matched the private reference. A fresh build on a second machine remains unverified. See the [measurements](docs/BENCHMARKS.md) for the separate hardware and emulator results.
+The historical 02.20 reproduction reused baseline ARM and VU1 objects. After normalizing one embedded diagnostic source path, all 12 rebuilt objects, the final ELF and all 66 package entries matched the private reference. A fresh build on a second machine remains unverified. See the [measurements](docs/BENCHMARKS.md) for the separate hardware and emulator results.
 
-各层源码使用版本清单核对。基线的 ARM 构建曾逐项比对 6,314 条编译作业。在独立目录重放 02.20 源码时，复用了基线 ARM 对象和本地生成的 VU1 对象，重新编译了 12 个变更对象。其中 IPU 的诊断宏记录了源文件路径。只对齐这个路径后，12 个对象、最终 ELF 和 VPK 内全部 66 项的内容均与私有真机构建逐字节一致。中间 GPU 静态库和 VPK 容器的整体摘要仍有差异。另带 LiveArea 图标的私有包多出 4 个界面文件，以上 66 项内容相同。公开脚本尚未在另一台空白机器上从头验证。运行数据和已知问题见 [README](README.md)。来源与许可见 [NOTICE.md](NOTICE.md) 和 [LICENSE](LICENSE)。
+以下为历史 02.20 复现记录。各层源码使用版本清单核对。基线的 ARM 构建曾逐项比对 6,314 条编译作业。在独立目录重放 02.20 源码时，复用了基线 ARM 对象和本地生成的 VU1 对象，重新编译了 12 个变更对象。其中 IPU 的诊断宏记录了源文件路径。只对齐这个路径后，12 个对象、最终 ELF 和 VPK 内全部 66 项的内容均与私有真机构建逐字节一致。中间 GPU 静态库和 VPK 容器的整体摘要仍有差异。另带 LiveArea 图标的私有包多出 4 个界面文件，以上 66 项内容相同。公开脚本尚未在另一台空白机器上从头验证。运行数据和已知问题见 [README](README.md)。来源与许可见 [NOTICE.md](NOTICE.md) 和 [LICENSE](LICENSE)。

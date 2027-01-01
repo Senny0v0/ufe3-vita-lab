@@ -1,4 +1,4 @@
-"""Build a private 02.20 device test from two pinned checkouts and local inputs.
+"""Build a private native GXM v2 device test from two pinned checkouts and local inputs.
 
 Run tools/native_gxm.py alone to audit the source patches without a disc or SDK.
 This entry point never installs, deploys, contacts a device or runs the game.
@@ -32,16 +32,25 @@ from vu_scalar_fast import optimize
 VU_RULE_INPUTS = (
     TOOLS_DIR / "vu_flag_fifo.py", TOOLS_DIR / "vu_events.py", TOOLS_DIR / "vu_fold.py",
     TOOLS_DIR / "vu_scalar_fast.py", TOOLS_DIR / "link_gxm.py", TOOLS_DIR / "build_gpu.py",
-    TOOLS_DIR / "repo_paths.py", NATIVE_MANIFEST, SRC / "ufe_gpu.c", SRC / "ufe_gpu.h", VITA2D_LICENSE,
+    TOOLS_DIR / "repo_paths.py", NATIVE_MANIFEST, SRC / "ufe_gpu.c", SRC / "ufe_gpu.h",
+    SRC / "ufe_bands.h", SRC / "ufe_stages.h", VITA2D_LICENSE,
 )
 
 MODULES = ("libGL.suprx", "libGLESv2.suprx", "libIMGEGL.suprx", "libgpu_es4_ext.suprx",
            "libpvrPSP2_WSEGL.suprx")
 SSE_HEADER = "78632498a57bf7e080e84cb8d74c47ce93b204cece77eab79de2908eb8bc92ed"
-TITLE = "UFE3 Battle Test 02.20"
+TITLE = "UFE3 GXM v2"
 TITLE_ID = "UFDR00001"
-VERSION = "02.20"
-PACKAGE = "ps2EntryRunner-r6-startup96-direct-battle720.vpk"
+VERSION = "02.24"
+PACKAGE = "ufe3-gxm-v2.vpk"
+
+
+def variant(profile=False, reference=False):
+    if reference:
+        return "reference", ("-DUFE_PROFILE_STAGES", "-DUFE_REFERENCE")
+    if profile:
+        return "profile", ("-DUFE_PROFILE_STAGES",)
+    return "fast", ()
 
 
 def environment(sdk: Path, sse: Path):
@@ -216,6 +225,8 @@ def main():
     p.add_argument("--modules", type=Path, help="Directory with the five local runtime modules")
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--configure-only", action="store_true")
+    p.add_argument("--profile-stages", action="store_true", help="Log stage median/P95 on device")
+    p.add_argument("--reference", action="store_true", help="Profile the synchronous 02.20 renderer")
     options = p.parse_args()
     require(sys.platform.startswith("linux") and __debug__, "Use Linux Python without optimization flags")
     require(options.sdk is not None and options.jobs >= 1, "Set VITASDK or --sdk and use positive --jobs")
@@ -242,10 +253,12 @@ def main():
         return
     sp.run(["ninja", "-C", build, "-j1", *special], check=True)
     sp.run(["ninja", "-C", build, "-j", str(options.jobs), "ps2EntryRunner"], check=True)
-    libs = compile_profile(build, native, profile, work / "replacement", game / "disc/SLPS_254.41")
+    mode, flags = variant(options.profile_stages, options.reference)
+    libs = compile_profile(build, native, profile, work / "replacement" / mode,
+                           game / "disc/SLPS_254.41", flags)
     vu = vu1(game, options.capture.resolve(), build, work / "vu1-arm-scalar")
-    dest = work / "device"
-    link(build, libs, vu, dest)
+    dest = work / "device" / mode
+    link(build, libs, vu, dest, flags)
     package(dest, options.modules.resolve(), game / "erx/out")
 
 

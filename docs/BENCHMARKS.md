@@ -4,6 +4,33 @@
 
 Use **FPS** for distinct displayed updates per wall-clock second and **steps/s** for guest progress. A step may submit no new image, and two changes can share a display slot. Count them separately. No complete fight has been measured on a physical PS Vita.
 
+## Native GXM v2 experiment · 02.24
+
+**These are capped Vita3K measurements.** No physical Vita run of v2 has been measured. See [build and hardware capture](../BUILD.md#compare-on-hardware). The older measurements below use separate build and pacing configurations.
+
+The two completed runs used the same isolated Vulkan instance, 1× resolution, VSync, surface synchronization enabled, a hard process limit of 0.75 host logical cores and no guest duty limiter. This cap does not simulate Vita clocks. The display counters measure submissions and guest progress. They cannot tell whether every queued image was visibly different.
+
+| Guest interval | Synchronous reference | Native v2 with stage counters |
+|---|---:|---:|
+| Entrance, ticks 1509–1569 | 8.005295 s | 6.633197 s |
+| Fight, ticks 1668–1796 | 40.664075 s | 32.671911 s |
+| Fight progress | 3.148 steps/s | 3.918 steps/s |
+
+Both traces had all 129 fight boundaries. The 24.5% difference in step rate is one completed pair, with different scheduling and no fixed random seed. A previous v2 run stopped at the pre-fight callback check. The final v2 build includes an additional check for the observed RAM mirror. Neither completed run hit the null callback, so these runs cannot confirm that the change fixes it on hardware. The reference was recorded before the additional check.
+
+The following windows cover tick 1740. They have 60 samples each and no skipped ticks. Times are exclusive within a thread. Different threads can overlap. Queueing time excludes asynchronous scanout. The v2 merge stage is absent.
+
+| Stage | Reference median / P95 (µs), 1720–1779 | V2 median / P95 (µs), 1716–1775 |
+|---|---:|---:|
+| EE and scheduler | 73,159 / 242,465 | 73,266 / 282,413 |
+| VIF1 and VU1 | 45,952 / 228,001 | 47,636 / 241,041 |
+| GS and geometry | 136,287 / 304,036 | 63,027 / 296,565 |
+| GXM handoff and submission | 27,482 / 33,500 | 2,602 / 5,247 |
+| CPU color merge | 1,059 / 1,308 | 0 / 0 |
+| Display | 8,052 / 168,748 | 480 / 870 |
+
+For comparison, the original **hardware 02.20 entrance** log has a median 24.866 ms from GXM handoff through readback and 8.241 ms of CPU merge for 60 batches starting at tick 1509. Those two stages account for 1.982 s of measured work across the 27.678 s display interval. Even completely removing both costs would leave substantial work on the CPU.
+
 ## Reproduce the summaries
 
 Run both commands from the repository root with Python 3.10 or later.

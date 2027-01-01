@@ -81,7 +81,7 @@ def shaders(work: Path, backend: str) -> None:
     (work / "ufe_gxp.h").write_text("\n".join(output) + "\n", encoding="ascii")
 
 
-def build(output: Path, smoke: bool, backend: str = "vita2d") -> None:
+def build(output: Path, smoke: bool, backend: str = "vita2d", reference: bool = False) -> None:
     if output.suffix != ".a":
         raise ValueError("--output must be a static archive (.a)")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +91,8 @@ def build(output: Path, smoke: bool, backend: str = "vita2d") -> None:
         cc = ["-std=gnu11", "-O3", "-mcpu=cortex-a9", "-mfpu=neon",
               "-mfloat-abi=hard", "-ffunction-sections", "-fdata-sections",
               "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", work]
+        if reference:
+            cc.append("-DUFE_REFERENCE")
         obj = work / "ufe_gpu.o"
         run("gcc", *cc, "-c", SRC / "ufe_gpu.c", "-o", obj)
         lib = work / "libufe_gpu.a"
@@ -99,10 +101,13 @@ def build(output: Path, smoke: bool, backend: str = "vita2d") -> None:
             main = work / "smoke.c"
             main.write_text(
                 '#include "ufe_gpu.h"\n'
-                'int main(void) { uint32_t p[4]; int r=ufe_gpu_init(640,224);\n'
-                '    if (!r) r=ufe_gpu_probe(p);\n'
+                'int main(void) { int r=ufe_gpu_init(640,224);\n'
+                '#ifdef UFE_REFERENCE\n    uint32_t p[4]; if (!r) r=ufe_gpu_probe(p);\n'
+                '#else\n    static uint32_t ui[640*224]; if (!r) r=ufe_gpu_begin(0);\n'
+                '    if (!r) r=ufe_gpu_end();\n'
+                '    if (!r) r=ufe_gpu_present(ui,640,224,778,544);\n#endif\n'
                 '    ufe_gpu_shutdown(); return r; }\n', encoding="ascii")
-            run("gcc", *cc, main, lib, "-Wl,--gc-sections", "-lSceGxm_stub", "-lSceSysmem_stub",
+            run("gcc", *cc, main, lib, "-Wl,--gc-sections", "-lSceGxm_stub", "-lSceSysmem_stub", "-lSceDisplay_stub",
                 "-o", work / "smoke.elf")
             if backend == "vita2d" and b"Sergi Granell" not in (work / "smoke.elf").read_bytes():
                 raise ValueError("Linked probe is missing the libvita2d notice")
@@ -115,7 +120,8 @@ def build(output: Path, smoke: bool, backend: str = "vita2d") -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reference", action="store_true")
     parser.add_argument("--smoke-link", action="store_true")
     parser.add_argument("--shaders", choices=["vita2d"], default="vita2d")
     options = parser.parse_args()
-    build(options.output.resolve(), options.smoke_link, options.shaders)
+    build(options.output.resolve(), options.smoke_link, options.shaders, options.reference)
