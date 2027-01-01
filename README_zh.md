@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-**实验分支 · GXM v2（02.24）**。请查看[构建和真机采集步骤](BUILD.md#compare-on-hardware)。下文是此前基线的进度和测量结果，v2 尚待真机验证。
+**实验分支 · GXM v2（02.25）**。02.24 真机在登场时提前退出。02.25 在[限速 Vita3K 测试](docs/BENCHMARKS.md)中跑完了 128 步脚本对战。无计时版两轮中一轮遇到 EE 入口缺失。真机尚未验证。请查看[构建和采集步骤](BUILD.md#compare-on-hardware)。下文介绍早期基线。
 
 这是把 PS2 日版《奥特曼格斗进化 3》（奥斗 3，`SLPS-25441`）移植到 PS Vita 的实验项目。
 

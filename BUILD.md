@@ -2,7 +2,7 @@
 
 Start in the **repository root**. For the offline checks, use [Quick start](README.md#quick-start). To replay the patches, use the two pinned checkouts below. A full build also requires your own Japanese release, locally captured VU1 inputs, VitaSDK, libvita2d and five local runtime modules. Keep all generated files outside this repository.
 
-Branch `exp/native-gxm-v2` starts at `319af0a`. The package version is **02.24**. Only the reference option retains the synchronous 02.20 rendering path and startup readback probe. The public 02.20 measurements do not describe this experiment.
+Branch `exp/native-gxm-v2` starts at `319af0a`. The package version is **02.25**. Only the reference option retains the synchronous 02.20 rendering path and startup readback probe. The public 02.20 measurements do not describe this experiment.
 
 本分支的默认构建使用 GXM 绘制、合成和缩放。对照版保留原有读回和 CPU 合成，用于同机比较。实测帧率需要在掌机上重新采集。
 
@@ -46,8 +46,8 @@ python3 -B tools/native_gxm.py --root "$game" --work "$work/arm-gxm-v2"
 | [vita-runtime.patch](patches/vita-runtime.patch) | 26 处文件改动，将上游运行时变为 01.18 的 ARM 基线。包括 CMake、启动、内存、调度、手柄和软件绘图 |
 | [battle-710.patch](patches/battle-710.patch) | 12 个 C++ 文件和 5 个头文件，包含对战输入、工作线程、绘图、IPU 和 VU1 运行时优化 |
 | [native-gxm.patch](patches/native-gxm.patch) | 在 710 中间层上加入 02.14 的 GXM 对战绘制、渲染校验和按键进度保护 |
-| [handoff-720.patch](patches/handoff-720.patch) | 在 02.14 层上改动 5 个文件，更新线程唤醒、回调检查、停滞检测和诊断记录。最终覆盖层共 12 个 C++ 文件和 9 个头文件或包含文件 |
-| [native-gxm-v2.patch](patches/native-gxm-v2.patch) | 在 02.20 后加入三缓冲提交、按帧配对、分段计时和对照模式。 |
+| [handoff-720.patch](patches/handoff-720.patch) | 在 02.14 层上改动 5 个文件，更新线程唤醒、回调检查、停滞检测和诊断记录。这一层共 12 个 C++ 文件和 9 个头文件或包含文件 |
+| [native-gxm-v2.patch](patches/native-gxm-v2.patch) | 在 02.20 后加入三缓冲提交、按帧配对、分段计时和对照模式。02.25 加入显示缓冲复用和独立的堆配置，覆盖层共 13 个 C++ 文件和 9 个头文件或包含文件。 |
 | [ufe_gpu.c](src/ufe_gpu.c) 和 [build_gpu.py](tools/build_gpu.py) | GXM 离屏绘制及本地着色器构建。对照版运行前验证清屏、深度和纹理 |
 | [native.json](tools/native.json) | 每个目标的补丁前后 SHA-256 和各层目录摘要。新增文件的原摘要为 `null`。文本使用 LF，旧头文件末尾多余的孤立回车已忽略 |
 | [display.cpp](src/display.cpp) 和 [manual_keys.h](src/manual_keys.h) | 直接显示、手柄采样及按键短按保留。省去实验室限速、预览和录像分支 |
@@ -55,7 +55,7 @@ python3 -B tools/native_gxm.py --root "$game" --work "$work/arm-gxm-v2"
 
 ### Test the worker without a device
 
-After replay, use a host C++20 compiler to test FIFO ordering and GPU mailbox completion with lost and coalesced wakeups. The [test](src/test_worker720.cpp) supplies its own semaphore implementation and needs no game files or SDK.
+After replay, use a host C++20 compiler to test FIFO ordering, mailbox completion, stage clocks, the stream fast paths and the entrance callback. The entrance test extracts only the decision function and its types from the patched runtime and supplies synthetic instruction words. The [test](src/test_worker720.cpp) supplies its own semaphore implementation and needs no game files or SDK.
 
 如需独立验证线程交接，在本目录重放补丁后使用支持 C++20 的主机编译器运行合成测试。它会模拟信号丢失、合并、超时与事件不可用，检查队列顺序、同步屏障和返回值。测试不需要掌机。
 
@@ -64,6 +64,11 @@ g++ -std=c++20 -O2 -pthread -I"$work/arm-gxm-v2/profile/source/ps2xRuntime/inclu
 "$work/worker720-test"
 g++ -std=c++20 -O2 -pthread src/test_stages.cpp -o "$work/test-stages"
 "$work/test-stages"
+g++ -std=c++20 -O2 src/test_stream.cpp -o "$work/test-stream"
+"$work/test-stream"
+sed '1,/^namespace intro719 {/d' "$work/arm-gxm-v2/profile/source/ps2xRuntime/src/lib/ps2_runtime.cpp" | sed '/^struct Watch {/,$d' > "$work/intro_guard.inc"
+g++ -std=c++20 -O2 -I"$work" src/test_intro.cpp -o "$work/test-intro"
+"$work/test-intro"
 ```
 
 ## Local ARM build · 从自备原盘构建
@@ -89,7 +94,23 @@ python3 -B "$helpers/build_gxm.py" --root "$game" --work "$work/arm-gxm-v2" \
 
 编译前会校验自备的 `SLPS_254.41`，并在本地读取登场回调检查所需的 10 个比对值。输入或片段校验失败时会停止构建。
 
-先生成 01.18 基线，再按 02.20 的编译方式把 12 个对象替换到两个静态库。其余翻译单元继续使用基线头文件。VU1 构建依次应用 FIFO、事件延迟结算、FMAC 合并和标量浮点优化。链接器检查手柄、线程、显示和 VU1 入口，拒绝带有限速器或固定日历的可执行文件。重新预链接 ERX 后须与原始本地输出逐文件一致。
+先生成 01.18 基线，再按 02.20 的编译方式把 12 个对象替换到两个静态库，再用第 13 个对象替换直接链接的堆配置。其余翻译单元继续使用基线头文件。VU1 构建依次应用 FIFO、事件延迟结算、FMAC 合并和标量浮点优化。链接器检查手柄、线程、显示和 VU1 入口，拒绝带有限速器或固定日历的可执行文件。重新预链接 ERX 后须与原始本地输出逐文件一致。
+
+### Memory and exit checks in 02.25
+
+The newlib heap is 128 MiB. The linker replaces the direct runner object that owns the heap setting. Use a fresh private work directory. The frame cache retains the 640-pixel pitch and allocates only the active rows. A 640 × 224 surface uses 560 KiB. The profile records newlib arena size, live allocation bytes and the allocator’s top chunk in `progress719.txt`. These counters cannot measure total system memory or GPU activity.
+
+For a 60-second stall, the profile writes the last scheduled thread, call depth, return address and up to six branch pairs as `stall-*` markers **after** the worker joins. The last scheduled guest PC can differ from the currently executing callee.
+
+Keep the new run’s `r618-xx` directory and `frames.tsv` together. For a native v2 profile, pass the marker directory or a UTF-8 list of its entry names to the offline check. The check requires a complete fight interval, input handoff, scheduled stop and scheduler return. It rejects caught worker exceptions even if the process exit code was zero.
+
+```bash
+python3 -B tools/check_fight.py "$work/markers.txt" "$work/frames.tsv"
+# Only for a separate fast build, without a timing file
+python3 -B tools/check_fight.py "$work/fast-markers.txt" --fast
+```
+
+真机复测时，请把同一轮的标记目录、提交记录和分段计时一起保存。若出现 `ee-throw-*`，先核对异常类型、游戏步、线程位置和堆空间。完整版本号以安装包为准，路线编号沿用 720。只分享汇总结果。
 
 ### Compare on hardware
 

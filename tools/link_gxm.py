@@ -55,13 +55,15 @@ def guard_definitions(boot: Path):
 
 def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, boot: Path, flags=()):
     manifest = json.loads(NATIVE_MANIFEST.read_text(encoding="utf8"))
-    require(fingerprint(overlay) == (21, manifest["v2"]), "Unverified overlay")
+    require(fingerprint(overlay) == (22, manifest["v2"]), "Unverified overlay")
     guards = guard_definitions(boot)
     sources = {Path(p) for p in manifest["battle-710.patch"]["files"] if p.endswith(".cpp")}
+    heap = Path("ps2xRuntime/src/lib/ps2_vita_runtime.cpp")
+    sources.add(heap)
     entries = [item for item in database(build) if Path(item["file"]).is_relative_to(baseline)
                and Path(item["file"]).relative_to(baseline) in sources]
-    require(len(entries) == len(sources) == len({Path(e["output"]).name for e in entries}) == 12,
-            "Expected exactly 12 native translation units")
+    require(len(entries) == len(sources) == len({Path(e["output"]).name for e in entries}) == 13,
+            "Expected exactly 13 native translation units")
     output.mkdir(exist_ok=True, parents=True)
     for entry in entries:
         original = Path(entry["file"])
@@ -76,7 +78,10 @@ def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, bo
         print("Compile native", src.name, flush=True)
         sp.run(args, cwd=build, check=True)
         check_elf(obj, machine=40, elf_class=1, kinds=(1,))
-    replacements = {}
+    # The heap symbol belongs to the directly linked runner, not either archive.
+    heap_entry, = [e for e in entries if Path(e["file"]) == baseline / heap]
+    entries.remove(heap_entry)
+    replacements = {heap_entry["output"]: str(output / Path(heap_entry["output"]).name)}
     for name, lib in (("ps2xRuntime", "libps2_runtime.a"), ("ps2xIOP", "libps2_iop.a")):
         rel = name + "/" + lib
         archive = output / lib
@@ -154,8 +159,8 @@ def link(build: Path, replacements: dict, vu_obj: Path, dest: Path, defines=()):
     require(len(set(names)) == len(names) and "InitWindow" in names and "EndDrawing" in names,
             "Unexpected presenter wrappers")
     flags, args = link_command(build)
-    require(len(replacements) == 2 and all(args.count(old) == 1 for old in replacements),
-            "The two replacement libraries must each be linked once")
+    require(len(replacements) == 3 and all(args.count(old) == 1 for old in replacements),
+            "The heap object and two replacement libraries must each be linked once")
     args = [replacements.get(arg, arg) for arg in args]
     import build_gpu
     gpu=dest/"libufe_gpu.a"

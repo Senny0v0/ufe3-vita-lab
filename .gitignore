@@ -39,10 +39,14 @@
 !/src/ufe_stages.h
 !/src/ufe_bands.h
 !/src/test_stages.cpp
+!/src/ufe_stream.h
+!/src/test_stream.cpp
+!/src/test_intro.cpp
 
 !/tools/
 !/tools/analyze.py
 !/tools/stage_report.py
+!/tools/check_fight.py
 !/tools/build_gpu.py
 !/tools/build_gxm.py
 !/tools/clean_guest.py

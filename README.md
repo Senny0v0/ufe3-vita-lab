@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-**Experimental branch · GXM v2 (02.24).** See [build and capture instructions](BUILD.md#compare-on-hardware). The status, architecture and measurements below describe the earlier baseline. Hardware validation of v2 is pending.
+**Experimental branch · GXM v2 (02.25).** The [capped Vita3K profile](docs/BENCHMARKS.md) completed 128 scripted fight steps. One of two fast runs stopped on a missing EE entry. The 02.24 Vita run ended during entrance. Hardware testing of 02.25 is pending. See the [build instructions](BUILD.md#compare-on-hardware). The rest of this page describes the baseline.
 
 An experimental PS Vita port of the PS2 game *Ultraman Fighting Evolution 3* (`SLPS-25441`).
 

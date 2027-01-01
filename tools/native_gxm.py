@@ -113,16 +113,19 @@ def prepare(game: Path, work: Path):
             require(fingerprint(changed) == (19, meta["gxm"]), "02.14 renderer mismatch")
             overlay(changed, "handoff-720.patch", meta["handoff-720.patch"])
             require(fingerprint(changed) == (21, meta["device"]), "02.20 source mismatch")
+            # This runner object owns newlib's heap size. Leave the 02.20 tree alone.
+            heap = Path("ps2xRuntime/src/lib/ps2_vita_runtime.cpp")
+            (changed / heap).write_bytes((base / heap).read_bytes())
             overlay(changed, "native-gxm-v2.patch", meta["native-gxm-v2.patch"])
             base.rename(stage)
             changed.rename(profile)
     require(fingerprint(stage) == (meta["stage_count"], meta["stage"]), "Baseline source mismatch")
-    require(fingerprint(profile) == (21, meta["v2"]),
+    require(fingerprint(profile) == (22, meta["v2"]),
             "Expected the v2 source profile. Use a fresh directory for each version.")
     for name in ("vita-runtime.patch", "battle-710.patch", "native-gxm.patch", "handoff-720.patch", "native-gxm-v2.patch"):
         raw = (PATCHES / name).read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(raw).hexdigest() == meta[name]["sha256"], f"Changed patch {name}")
-    print("Verified native GXM v2 on 02.20 (12 C++ files and 9 headers/includes).", flush=True)
+    print("Verified native GXM v2 on 02.20 (13 C++ files and 9 headers/includes).", flush=True)
     return stage, profile
 
 

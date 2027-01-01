@@ -14,6 +14,29 @@ diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_em
          const uint64_t total = m_impl->eeCycleCarry + eeCycles;
          const uint64_t iopCycles = total / 8u;
          m_impl->eeCycleCarry = total % 8u;
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -19,8 +19,8 @@
+     template<class Emit> void WithTriangles(Emit emit)
+     {
+         std::lock_guard<std::mutex> lock(m_mutex);
+-        emit([this](const GSPrimitiveBatch &batch) {
+-            if (m_vram) DrawTriangle(batch);
++        emit([this](const GSPrimitiveBatch &batch, bool *strip) {
++            if (m_vram) DrawTriangle(batch,strip);
+         });
+     }
+
+@@ -54,7 +54,7 @@
+
+     void DrawPrimitive(const GSPrimitiveBatch &batch);
+     void DrawSprite(const GSPrimitiveBatch &batch);
+-    void DrawTriangle(const GSPrimitiveBatch &batch);
++    void DrawTriangle(const GSPrimitiveBatch &batch, bool *strip=nullptr);
+     void DrawLine(const GSPrimitiveBatch &batch);
+     void WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog);
+     uint32_t SampleTexture(const GSDrawState &state, float s, float t, float q, uint16_t u, uint16_t v);
 diff --git a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
 --- a/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
 +++ b/ps2xRuntime/include/runtime/gs/gs_path1_queue.h
@@ -180,7 +203,18 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
      }
      void close() {
          if(created) {
-@@ -229,12 +285,18 @@
+@@ -209,8 +265,9 @@
+     static UfeGpuVertex project(const GSVertex& v,const GSDrawState& s) {
+         const auto &o=s.context.xyoffset;
+         const float inv=std::fabs(v.q)>1.0e-8f?1.f/v.q:1.f;
+-        const int fog=s.prim.fge?int(v.fog):255;
++        const unsigned fog=s.prim.fge?unsigned(v.fog):255u;
+         auto tint=[&](unsigned value,unsigned bg){
++            if (fog==255u) return std::min(255u,value*2u);
+             return std::min(255u,(value*2u*fog+bg*(255-fog)+127u)/255u);
+         };
+         const unsigned color=tint(v.r,s.fogR)|(tint(v.g,s.fogG)<<8)|(tint(v.b,s.fogB)<<16)|0xff000000u;
+@@ -229,12 +286,18 @@
          UfeGpuVertex dst[3];
          for(unsigned i=0;i<3;++i){
              dst[i]=project(batch.vertices[i],s);
@@ -199,7 +233,7 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
          vertices.insert(vertices.end(),dst,dst+3);
          return true;
      }
-@@ -246,14 +308,42 @@
+@@ -246,14 +309,42 @@
          recording=false;
          clearPackets();
      }
@@ -243,7 +277,7 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
              uint8_t* frame=vram+fbp*8192u;
              for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x) {
                  const uint32_t px=pixels[y*W+x];
-@@ -284,6 +374,7 @@
+@@ -284,6 +375,7 @@
          }
          if(rc)fail(rc);else clearPackets();
      }
@@ -251,7 +285,7 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
  };
  static Layer *live=nullptr;
  static void depthClear(unsigned fbp) {
-@@ -305,6 +396,7 @@
+@@ -305,6 +397,7 @@
      using namespace ufe_layer;
      auto *p=live;
      if(!p||p->bad.load(std::memory_order_acquire))return false;
@@ -259,7 +293,7 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
      const auto current=tick.load(std::memory_order_acquire);
      auto good=p->lastPad.load(std::memory_order_acquire);
      const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
-@@ -321,6 +413,7 @@
+@@ -321,6 +414,7 @@
              return false;
          }
      } else p->missingSince=0;
@@ -267,7 +301,7 @@ diff --git a/ps2xRuntime/include/runtime/gs/gxm_scene.inc b/ps2xRuntime/include/
      return true;
  }
  extern "C" void ufeSceneClose(){
-@@ -330,5 +423,19 @@
+@@ -330,5 +424,19 @@
  void GSCpuBackend::ResolveGxmUnlocked()
  {
      auto* p=ufe_layer::live;
@@ -327,6 +361,32 @@ diff --git a/ps2xRuntime/include/runtime/gs/ufe_gpu.h b/ps2xRuntime/include/runt
  void ufe_gpu_shutdown(void);
 
  #ifdef __cplusplus
+diff --git a/ps2xRuntime/include/runtime/vu_replay.h b/ps2xRuntime/include/runtime/vu_replay.h
+--- a/ps2xRuntime/include/runtime/vu_replay.h
++++ b/ps2xRuntime/include/runtime/vu_replay.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "ufe_stream.h"
+ #include "runtime/ps2_vu1.h"
+ #include <atomic>
+ #include <cstddef>
+@@ -17,6 +18,7 @@
+ inline std::atomic<uint32_t> hits{},savedPairs{},blocks{},overflow{};
+ struct Tape {
+     static constexpr uint32_t memory=16384u;
++    ufe_stream::WrittenRange written;
+     VU1State out;
+     uint64_t pairs;
+     uint32_t used,count;
+@@ -101,7 +103,7 @@
+         if (!capture) return;
+         auto &t=*capture->tape;
+         std::memcpy(&t.out,&state,sizeof(state));
+-        std::memcpy(t.output,data,Tape::memory);
++        t.written.record(t.output,t.input,data);
+         t.pairs=pairs;
+         capture->valid=true;
+         capture=nullptr;
 diff --git a/ps2xRuntime/include/worker720.h b/ps2xRuntime/include/worker720.h
 --- a/ps2xRuntime/include/worker720.h
 +++ b/ps2xRuntime/include/worker720.h
@@ -342,7 +402,12 @@ diff --git a/ps2xRuntime/include/worker720.h b/ps2xRuntime/include/worker720.h
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-@@ -2302,10 +2302,15 @@
+@@ -1,3 +1,4 @@
++#include "ufe_stream.h"
+ #include <cstdlib>
+ #if defined(__ARM_NEON)
+ #include <arm_neon.h>
+@@ -2302,10 +2303,15 @@
      m_texturePageCache.Invalidate();
  }
 
@@ -359,7 +424,27 @@ diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/
      // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
  }
 
-@@ -3002,15 +3007,22 @@
+@@ -2997,20 +3003,46 @@
+     }
+ }
+
+-void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
++void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, bool *strip)
+ {
++#ifndef UFE_REFERENCE
++    // Carry is scoped to one locked packed tag. No intervening primitive,
++    // texture transfer, state change or suppressed vertex is allowed.
++    if (strip && *strip) {
++        auto *pass=ufe_layer::live;
++        if (pass && pass->recording && !pass->bad.load(std::memory_order_relaxed) &&
++            pass->vertices.size()>=3 && pass->vertices.size()<ufe_layer::MaxFaces*3u) {
++            ufe_stream::extendStrip(pass->vertices,
++                ufe_layer::Layer::project(batch.vertices[2],batch.state));
++            return;
++        }
++        *strip=false;
++    }
++#endif
      if (auto* pass=ufe_layer::live; pass) {
          if (pass->bad.load(std::memory_order_relaxed)) return;
          if (!pass->recording) {
@@ -371,7 +456,13 @@ diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/
              ResolveGxmUnlocked();
              pass->recording=false;
          } else if (m_vram && m_vramSize>=GSMem::MEMORY_SIZE && ufe_layer::opaque(batch.state)) {
-             if (pass->push(batch,m_vram,m_texturePageCache,m_clut)) return;
+-            if (pass->push(batch,m_vram,m_texturePageCache,m_clut)) return;
++            if (pass->push(batch,m_vram,m_texturePageCache,m_clut)) {
++#ifndef UFE_REFERENCE
++                if (strip) *strip=true;
++#endif
++                return;
++            }
              // Never overrun a frame arena or leave unsubmitted geometry pending.
 +#ifdef UFE_REFERENCE
              pass->fail(-111);return;
@@ -382,6 +473,68 @@ diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/
          } else if(batch.state.context.zbuf.zmask && !pass->vertices.empty()) {
              ResolveGxmUnlocked();
          }
+@@ -3781,16 +3813,13 @@
+
+ namespace
+ {
+-    // At most one retired host buffer per presenter. The active rectangle
+-    // is overwritten, and the border is already zero for this display mode.
+-    thread_local std::vector<uint8_t> sparePresentation;
++    // Temporary CRT and candidate buffers never escape the presenting thread.
++    thread_local ufe_stream::PresentationPool presentationPool;
+ }
+
+-void GSCpuBackend::RecyclePresentationBuffer(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++void GSCpuBackend::RecyclePresentationBuffer(std::vector<uint8_t> &pixels, uint32_t, uint32_t)
+ {
+-    if (width == kHostFrameWidth && height == 224u &&
+-        pixels.size() == kHostFrameWidth * kHostFrameHeight * 4u && sparePresentation.empty())
+-        sparePresentation.swap(pixels);
++    presentationPool.retire(pixels);
+ }
+
+ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
+@@ -3806,11 +3835,8 @@
+     if (!m_vram || m_vramSize == 0u)
+         return false;
+
+-    if (width == kHostFrameWidth && height == 224u && outPixels.empty() &&
+-        sparePresentation.size() == kHostFrameWidth * kHostFrameHeight * 4u)
+-        outPixels.swap(sparePresentation);
+-    else
+-        outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
++    static_assert(kHostFrameWidth==640u && kHostFrameHeight==512u);
++    if (!presentationPool.acquire(outPixels,width,height)) return false;
+     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
+     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
+     const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
+@@ -4020,7 +4046,7 @@
+             {
+                 if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
+                     continue;
+-                std::vector<uint8_t> candidatePixels;
++                auto &candidatePixels = presentationPool.candidate;
+                 if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                     continue;
+                 if (!hasNonBlackPixel(candidatePixels, width, height))
+@@ -4056,14 +4082,15 @@
+     if (valid1 && valid2)
+     {
+         GSFrameReg selected1{}, selected2{};
+-        std::vector<uint8_t> crt1, crt2;
++        auto &crt1 = presentationPool.crt1;
++        auto &crt2 = presentationPool.crt2;
+         bool preferred1 = false, preferred2 = false;
+         if (copySource(displayFrame1, origin1, width1, height1, false, true, selected1, crt1, preferred1) &&
+             copySource(displayFrame2, origin2, width2, height2, false, true, selected2, crt2, preferred2))
+         {
+             result.width = std::max(width1, width2);
+             result.height = std::max(height1, height2);
+-            result.pixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
++            if (!presentationPool.acquire(result.pixels,result.width,result.height)) return {};
+             const uint8_t bgR = static_cast<uint8_t>(request.bgcolor);
+             const uint8_t bgG = static_cast<uint8_t>(request.bgcolor >> 8u);
+             const uint8_t bgB = static_cast<uint8_t>(request.bgcolor >> 16u);
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
@@ -391,6 +544,19 @@ diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_
  #include <map>
  #include <cstdlib>
  #include "runtime/gs/gs_frontend.h"
+@@ -575,9 +577,9 @@
+     {
+         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+         // Only recycle a fully retired buffer while readers are excluded.
+-        if (m_hasHostPresentationFrame && hasFrame && width == m_hostPresentationWidth &&
+-            height == m_hostPresentationHeight)
+-            GSCpuBackend::RecyclePresentationBuffer(m_hostPresentationFrame, width, height);
++        if (m_hasHostPresentationFrame)
++            GSCpuBackend::RecyclePresentationBuffer(m_hostPresentationFrame,
++                m_hostPresentationWidth, m_hostPresentationHeight);
+         m_hostPresentationFrame = std::move(frame.pixels);
+         m_hostPresentationWidth = width;
+         m_hostPresentationHeight = height;
 @@ -632,7 +634,12 @@
          const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
          if (packedRowBytes == sourceRowBytes && outPixels.size() <= m_hostPresentationFrame.size())
@@ -413,7 +579,26 @@ diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!data || sizeBytes < 16 || !m_backend)
          return;
-@@ -842,6 +850,7 @@
+@@ -756,6 +764,7 @@
+                 for (int i=0;i<3;i++) batch.vertices[i]=m_vtxQueue[i];
+                 const bool fog=(tagHi&0xfffu)==0x412u;
+                 const bool strip=m_prim.type==GS_PRIM_TRISTRIP;
++                bool carry=false;
+                 raster->WithTriangles([&](auto submit) {
+                     for (uint32_t i=0;i<nloop;++i)
+                     {
+@@ -781,8 +790,8 @@
+                         if (++m_vtxCount<3) continue;
+                         if (!(zf&(1ull<<47))) {
+                             if (m_hasPreferredDisplaySource) updatePreferredDisplaySourceForDraw(batch);
+-                            submit(batch);
+-                        }
++                            submit(batch,strip?&carry:nullptr);
++                        } else carry=false;
+                         if (strip) {
+                             batch.vertices[0]=batch.vertices[1];
+                             batch.vertices[1]=batch.vertices[2];
+@@ -842,6 +851,7 @@
 
  bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -429,15 +614,19 @@ diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Ke
  extern "C" void ufeSceneTick(unsigned);
  #include "runtime/ee_scheduler.h"
  #include "ps2x/iop/iop_subsystem.h"
-@@ -337,6 +338,7 @@
+@@ -335,8 +336,11 @@
+     }
+ }
 
++PS2Runtime::RecompiledFunction ufeDispatchTarget(PS2Runtime &, uint32_t);
++
  void EeScheduler::run()
  {
 +    UFE_STAGE(EE);
      assertExecutor();
      m_running.store(true, std::memory_order_release);
 
-@@ -360,7 +362,7 @@
+@@ -360,7 +364,7 @@
  #if defined(PLATFORM_VITA)
                  const auto idleStarted = std::chrono::steady_clock::now();
  #endif
@@ -446,7 +635,53 @@ diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Ke
  #if defined(PLATFORM_VITA)
                  const auto idleUs = std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - idleStarted).count();
-@@ -2167,6 +2169,7 @@
+@@ -459,7 +463,8 @@
+             continue;
+         }
+
+-        if (!m_runtime.hasFunction(context.pc))
++        const auto function = ufeDispatchTarget(m_runtime,context.pc);
++        if (!function)
+         {
+             if (!running->invocations.empty())
+             {
+@@ -478,7 +483,6 @@
+             }
+             continue;
+         }
+-        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+
+         if (checkpointDue(kGuestDispatchCycles))
+         {
+@@ -503,8 +507,9 @@
+         catch (...)
+         {
+             m_guestExecuting.store(false, std::memory_order_release);
++            if (auto *owner=currentThread()) publishDebugContext(owner->activeContext());
+             m_running.store(false, std::memory_order_release);
+-            publishSnapshot();
++            // Even the debug snapshot allocates. Never mask the real exception.
+             throw;
+         }
+
+@@ -1763,6 +1768,16 @@
+
+ void EeScheduler::publishSnapshot()
+ {
++#if defined(PLATFORM_VITA)
++    // Only the debug UI and periodic telemetry read this sorted snapshot.
++    // Keep scheduling, IRQs, events and the live debug PC at full resolution.
++    static thread_local uint64_t sampled = UINT64_MAX;
++    if (m_running.load(std::memory_order_relaxed) && m_vsyncTick &&
++        !m_stopRequested.load(std::memory_order_relaxed)) {
++        if (sampled == m_vsyncTick) return;
++        sampled = m_vsyncTick;
++    } else sampled = UINT64_MAX;
++#endif
+     EeKernelSnapshot next{};
+     next.sequence = ++m_snapshotSequence;
+     next.eeCycle = m_eeCycle;
+@@ -2167,6 +2182,7 @@
              std::memcpy(&scene, m_rdram + 0x0042ab5cu, sizeof(scene));
              vita_startup::guestScene.store(scene, std::memory_order_relaxed);
              extern void publishGuestPicture(PS2Runtime &, uint64_t, uint32_t);
@@ -473,13 +708,14 @@ diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,6 @@
++#include <malloc.h>
 +#include "ufe_stages.h"
 +#include "runtime/gs/ufe_gpu.h"
  #include "load718.h"
  #include "worker720.h"
  // Entrance diagnostics introduced in 02.19. Included only by the runtime translation unit.
-@@ -10,7 +12,7 @@
+@@ -10,7 +13,7 @@
      uint32_t site, target, fallthrough, ra, object, arg, type, table, slot, stack, polls;
      bool indirect;
  };
@@ -488,19 +724,40 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
  inline uint32_t word(const uint8_t* data,uint32_t offset) {
      uint32_t out;
      std::memcpy(&out,data+offset,sizeof(out));
-@@ -20,7 +22,10 @@
+@@ -20,8 +23,30 @@
      // Only ordinary aligned EE main memory, no peripheral reads, aliases or wrapped offsets.
      return addr>=0x10000u && !(addr&3u) && addr<size && bytes<=size-addr;
  }
 -inline Decision examine(const Call& c,const uint8_t *ram,uint32_t size,bool used) {
+-    if(!c.indirect || c.site!=caller || c.target!=0u || c.polls<1540u || c.polls>1550u)
 +constexpr uint32_t emptyAlias=0x20000000u;
 +struct Prior { uint32_t reads,object,table,target; };
++constexpr uint32_t endPoll=1860;
++struct AliasPasses {
++    bool entered=false;
++    uint32_t object=0, last=0, count=0;
++    bool duplicate(const Call& c) const {
++        if(c.polls<=1550u) return entered;
++        return !object || c.object!=object || c.polls<=last;
++    }
++    void accept(const Call& c) {
++        if(c.polls<=1550u) {
++            entered=true;
++            if(c.table==emptyAlias) object=c.object;
++        } else {
++            last=c.polls;
++            ++count;
++        }
++    }
++};
 +inline Decision examine(const Call& c,const uint8_t *ram,uint32_t size,bool used,
 +                        Prior prev, uint32_t physicalSlot) {
-     if(!c.indirect || c.site!=caller || c.target!=0u || c.polls<1540u || c.polls>1550u)
++    if(!c.indirect || c.site!=caller || c.target!=0u || c.polls<1540u || c.polls>=endPoll ||
++       (c.polls>1550u && c.table!=emptyAlias))
          return Decision::untouched;
      if(used)return Decision::repeat;
-@@ -33,6 +38,26 @@
+     if(c.fallthrough!=resume || c.ra!=resume || c.arg!=c.object || c.type!=0 || c.slot!=0)
+@@ -33,6 +58,26 @@
         word(ram,resume+8u)!=UFE_GUARD_WORD_6) return Decision::code;
      if(!valid(size,c.object,20u) || ram[c.object+19u]!=0 || word(ram,c.object)!=c.table)
          return Decision::object;
@@ -527,7 +784,16 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
      if(c.table && !valid(size,c.table,8u))return Decision::callback;
      if(word(ram,c.table+4u)!=0u)return Decision::callback;
      if(!valid(size,c.stack,16u) || (c.stack&7u) ||
-@@ -571,8 +596,14 @@
+@@ -91,7 +136,7 @@
+ namespace intro719 {
+ struct History {
+     uint32_t calls=0, ok=0, object=0, table=0, target=0, reads=0;
+-    bool used=false;
++    AliasPasses passes;
+ };
+ static History history;
+ }
+@@ -571,8 +616,14 @@
      uint32_t width = 0u;
      uint32_t height = 0u;
      uint32_t displayFbp = 0u;
@@ -542,29 +808,228 @@ diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runti
      if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
                                                     width,
                                                     height,
-@@ -1997,7 +2028,12 @@
+@@ -1662,6 +1713,20 @@
+     }
+ }
+
++// Guest calls and scheduler dispatches used to probe the dense table twice.
++// Keep rare module imports and empty return stubs on the original path.
++PS2Runtime::RecompiledFunction ufeDispatchTarget(PS2Runtime &runtime, uint32_t address)
++{
++    uint32_t slot;
++    if (generatedFunctionTableSlot(address,slot)) {
++        if (auto f = g_ps2RecompiledFunctionTable[slot]) {
++            pushDispatchPc(address);
++            return f;
++        }
++    }
++    return runtime.hasFunction(address) ? runtime.lookupFunction(address) : nullptr;
++}
++
+ bool PS2Runtime::hasFunction(uint32_t address) const
+ {
+     uint32_t slot = 0u;
+@@ -1980,10 +2045,10 @@
+     {
+         const uint32_t polls=vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed);
+         auto& h=intro719::history;
+-        if (polls>=1500u && polls<1660u)
++        if (polls>=1500u && polls<intro719::endPoll)
+         {
+             ++h.calls;
+-            if(targetPc!=0u && polls>=1540u && polls<=1550u)
++            if(targetPc!=0u && polls>=1540u)
+             {
+                 ++h.ok;
+                 h.reads=polls;
+@@ -1992,14 +2057,41 @@
+                 h.target=targetPc;
+             }
+         }
+-        if(targetPc==0u && polls>=1540u && polls<=1550u)
++        if(targetPc==0u && polls>=1540u && polls<intro719::endPoll)
+         {
              const intro719::Call c{sourcePc,targetPc,fallthroughPc,getRegU32(ctx,31),
                  getRegU32(ctx,16),getRegU32(ctx,4),getRegU32(ctx,5),getRegU32(ctx,14),
                  getRegU32(ctx,15),getRegU32(ctx,29),polls,true};
 -            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,h.used);
 +            const uint32_t slotPhysical=c.table==intro719::emptyAlias
 +                ? m_memory.translateAddress(c.table+4u) : UINT32_MAX;
-+            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,h.used,
++            // The same list walk also runs during the pre-fight handoff.
++            // Check a fresh predecessor and the complete alias signature there.
++            // One known object can recur on later polls. Never accept a
++            // second occurrence within a poll or a different object.
++            const bool late = polls>1550u;
++            const bool used=h.passes.duplicate(c);
++            const auto decision=intro719::examine(c,rdram,PS2_RAM_SIZE,used,
 +                {h.reads,h.object,h.table,h.target},slotPhysical);
-+            if(c.table==intro719::emptyAlias)
-+                vita_startup::diagnosticMarker("intro-alias-offset",slotPhysical);
++            if(c.table==intro719::emptyAlias && (!late || !h.passes.count))
++                vita_startup::diagnosticMarker(late?"intro-late-offset":"intro-alias-offset",slotPhysical);
              const bool once=decision==intro719::Decision::once;
-             if(!h.used)
+-            if(!h.used)
++            if(late && !h.passes.count)
++            {
++                vita_startup::diagnosticMarker("intro-late-call",uint32_t(decision));
++                vita_startup::diagnosticMarker("intro-late-reads",c.polls);
++                vita_startup::diagnosticMarker("intro-late-obj",c.object);
++                vita_startup::diagnosticMarker("intro-late-table",c.table);
++                vita_startup::diagnosticMarker("intro-late-tick",uint32_t(m_memory.gs().vsyncTick.load(std::memory_order_relaxed)));
++                if(!once) {
++                    vita_startup::diagnosticMarker("intro-late-prev",h.object);
++                    vita_startup::diagnosticMarker("intro-late-ref",h.table);
++                    vita_startup::diagnosticMarker("intro-late-reads-prev",h.reads);
++                    vita_startup::diagnosticMarker("intro-late-target",h.target);
++                    if(rdram && intro719::valid(PS2_RAM_SIZE,c.stack,16))
++                        vita_startup::diagnosticMarker("intro-late-parent",intro719::word(rdram,c.stack+8u));
++                }
++            }
++            else if(!late && !used)
              {
+                 vita_startup::diagnosticMarker("intro-null-call",uint32_t(decision));
+                 vita_startup::diagnosticMarker("intro-null-reads",c.polls);
+@@ -2011,14 +2103,17 @@
+             }
+             if(!once)
+             {
+-                if(h.used)vita_startup::diagnosticMarker("intro-null-repeat",polls);
++                if(used)vita_startup::diagnosticMarker("intro-null-repeat",polls);
++                vita_startup::diagnosticMarker("intro-rejected-reason",uint32_t(decision));
++                vita_startup::diagnosticMarker("intro-rejected-reads",polls);
++                vita_startup::diagnosticMarker("intro-rejected-obj",c.object);
+                 reportMissingFunction(rdram,ctx,targetPc,sourcePc,kind,debugName);
+                 requestStop();
+                 return false;
+             }
+             // Leave all live registers and guest memory alone. Resume at the
+             // existing epilogue, including if this safe point yields immediately.
+-            h.used=true;
++            h.passes.accept(c);
+             ctx->pc=fallthroughPc;
+             return !(m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles));
+         }
+@@ -2043,7 +2138,8 @@
+         return false;
+     }
+
+-    if (!hasFunction(targetPc))
++    const auto targetFn = ufeDispatchTarget(*this,targetPc);
++    if (!targetFn)
+     {
+         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+
+@@ -2065,7 +2161,6 @@
+         return false;
+     }
+
+-    RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
+     const uint64_t yieldsBefore = m_eeYieldCount;
+     targetFn(rdram, ctx, this);
+@@ -3080,6 +3175,35 @@
+             vita_startup::diagnosticMarker("run-worker-stack-unknown", static_cast<uint32_t>(stackInfo));
+ #endif
+         ThreadNaming::SetCurrentThreadName("GameThread");
++        // Only touch storage on an exceptional exit. The Vita has no usable
++        // stderr stream in release builds. Keep the reason bounded and local.
++        const auto workerFailure = [&](const char *reason) noexcept {
++            auto mark = vita_startup::diagnosticMarker;
++            const auto &last = g_branchRing[(g_branchRingPos-1u)&63u];
++            const auto &dispatch = g_schedRing[(g_schedRingPos-1u)&31u];
++            const auto heap = mallinfo();
++            mark("ee-throw-arena",uint32_t(heap.arena));
++            mark("ee-throw-used",uint32_t(heap.uordblks));
++            mark("ee-throw-top",uint32_t(heap.keepcost));
++            mark("ee-throw-tick", uint32_t(m_memory.gs().vsyncTick.load(std::memory_order_relaxed)));
++            mark("ee-throw-reads", vita_startup::padGuestTrace.reads.load(std::memory_order_relaxed));
++            mark("ee-throw-pc", m_debugPc.load(std::memory_order_relaxed));
++            mark("ee-throw-ra", m_debugRa.load(std::memory_order_relaxed));
++            mark("ee-throw-from", last.source);
++            mark("ee-throw-to", last.target);
++            mark("ee-throw-dispatch", dispatch.pc);
++            mark("ee-throw-depth", dispatch.depth);
++            mark("ee-throw-thread", dispatch.thread);
++            char label[72]="ee-throw-";
++            unsigned n=9;
++            for (; reason && *reason && n+1<sizeof(label); ++reason) {
++                const char c=*reason;
++                if(c=='/' || c=='\\') break;
++                label[n++]=((c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9')) ? c : '-';
++            }
++            label[n]=0;
++            mark(label,1u);
++        };
+         try
+         {
+             gs_stream::Session rasterSession(&m_gifArbiter,&m_gs,[](void *p,const uint8_t *v,uint32_t n){static_cast<GS*>(p)->processGIFPacket(v,n);});
+@@ -3095,10 +3219,12 @@
+         }
+         catch (const std::exception &e)
+         {
++            workerFailure(e.what());
+             std::cerr << "Error during program execution: " << e.what() << std::endl;
+         }
+         catch (...)
+         {
++            workerFailure("unknown");
+             std::cerr << "Error during program execution: unknown exception" << std::endl;
+         }
+         gameThreadFinished.store(true, std::memory_order_release);
+@@ -3421,6 +3547,12 @@
+             sample("mc-sync", vita_startup::memoryCardSyncCalls.load(std::memory_order_relaxed));
+             sample("mc-command", vita_startup::lastMemoryCardCommand.load(std::memory_order_relaxed));
+             sample("mc-result", vita_startup::lastMemoryCardResult.load(std::memory_order_relaxed));
++#ifdef UFE_PROFILE_STAGES
++            const auto heap = mallinfo();
++            sample("heap-arena",uint32_t(heap.arena));
++            sample("heap-used",uint32_t(heap.uordblks));
++            sample("heap-top",uint32_t(heap.keepcost));
++#endif
+             sample("sync720-producer",worker720::state[0].load(std::memory_order_relaxed));
+             sample("sync720-consumer",worker720::state[1].load(std::memory_order_relaxed));
+             sample("sync720-bridge",worker720::state[2].load(std::memory_order_relaxed));
+@@ -3546,9 +3678,32 @@
+         if (!joinStatus)
+         {
+             vita_startup::diagnosticMarker("run-worker-joined");
++#ifdef UFE_PROFILE_STAGES
++            // Both rings are worker-owned. Read them only after pthread_join.
++            if (watch719.idle>=60000u)
++            {
++                const auto& dispatch=g_schedRing[(g_schedRingPos-1u)&31u];
++                vita_startup::diagnosticMarker("stall-dispatch",dispatch.pc);
++                vita_startup::diagnosticMarker("stall-thread",dispatch.thread);
++                vita_startup::diagnosticMarker("stall-depth",dispatch.depth);
++                vita_startup::diagnosticMarker("stall-ra",dispatch.ra);
++                for (unsigned i=0;i<6 && i<g_branchRingPos;++i) {
++                    char label[32];
++                    const auto& branch=g_branchRing[(g_branchRingPos-1u-i)&63u];
++                    std::snprintf(label,sizeof(label),"stall-from-%u",i);
++                    vita_startup::diagnosticMarker(label,branch.source);
++                    std::snprintf(label,sizeof(label),"stall-to-%u",i);
++                    vita_startup::diagnosticMarker(label,branch.target);
++                }
++            }
++#endif
+             const auto& hist=intro719::history;
+             vita_startup::diagnosticMarker("intro-calls",hist.calls);
+             vita_startup::diagnosticMarker("intro-valid",hist.ok);
++            if(hist.passes.count) {
++                vita_startup::diagnosticMarker("intro-late-count",hist.passes.count);
++                vita_startup::diagnosticMarker("intro-late-last",hist.passes.last);
++            }
+             if(hist.ok)
+             {
+                 vita_startup::diagnosticMarker("intro-ref-reads",hist.reads);
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++#include "ufe_stream.h"
 +#include "ufe_stages.h"
  #include <string>
  #include <algorithm>
  #include "runtime/ps2_vu1.h"
-@@ -379,6 +380,7 @@
+@@ -379,6 +381,7 @@
 
  void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -572,6 +1037,19 @@ diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/
      if (sizeBytes == 0u)
          return;
      gs_stream::Window rasterWindow;
+@@ -761,6 +764,12 @@
+             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+             {
+                 const uint8_t *srcBase = data + pos;
++                static const bool traceSlow = std::getenv("PS2X_TRACE_VU1") != nullptr;
++                if (!traceSlow && ufe_stream::unpack(m_vu1Data,srcBase,vuAddr,writeVectorCount,
++                        vn,vl,zeroExtend,maskEnable,vif1_regs.mode,cl,wl)) {
++                    pos += totalBytes;
++                    continue;
++                }
+                 uint32_t srcIndex = 0u;
+                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+                 {
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
@@ -588,6 +1066,15 @@ diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps
      resetScheduler();
      m_state.pc = startPC & microAddressMask();
      m_state.ebit = false;
+@@ -2197,7 +2199,7 @@
+         g_vu1Trace.xgkicks.fetch_add(record->count,std::memory_order_relaxed);
+         g_vu1Trace.xgkickBytes.fetch_add(offset,std::memory_order_relaxed);
+         std::memcpy(&m_state,&record->out,sizeof(m_state));
+-        std::memcpy(vuData,record->output,vu_replay::Tape::memory);
++        record->written.restore(vuData,record->output);
+         env.pairs=record->pairs;
+     }
+     else
 @@ -2223,6 +2225,7 @@
                           uint8_t *vuData, uint32_t dataSize,
                           GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -596,3 +1083,15 @@ diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps
      m_activeVuData = vuData;
      m_activeVuDataSize = dataSize;
      m_activeGs = &gs;
+diff --git a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+--- a/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_vita_runtime.cpp
+@@ -5,7 +5,7 @@
+
+ // Heap sizes must live in a native object as well(bc of LTO).
+ // the newlib malloc/new arena (PS2 guest RAM 32MB + GS + buffers live here).
+-extern "C" unsigned int _newlib_heap_size_user = 96u * 1024u * 1024u;
++extern "C" unsigned int _newlib_heap_size_user = 128u * 1024u * 1024u;
+ extern "C" unsigned int sceLibcHeapSize = 8u * 1024u * 1024u;
+
+ namespace

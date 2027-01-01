@@ -33,7 +33,7 @@ VU_RULE_INPUTS = (
     TOOLS_DIR / "vu_flag_fifo.py", TOOLS_DIR / "vu_events.py", TOOLS_DIR / "vu_fold.py",
     TOOLS_DIR / "vu_scalar_fast.py", TOOLS_DIR / "link_gxm.py", TOOLS_DIR / "build_gpu.py",
     TOOLS_DIR / "repo_paths.py", NATIVE_MANIFEST, SRC / "ufe_gpu.c", SRC / "ufe_gpu.h",
-    SRC / "ufe_bands.h", SRC / "ufe_stages.h", VITA2D_LICENSE,
+    SRC / "ufe_bands.h", SRC / "ufe_stages.h", SRC / "ufe_stream.h", VITA2D_LICENSE,
 )
 
 MODULES = ("libGL.suprx", "libGLESv2.suprx", "libIMGEGL.suprx", "libgpu_es4_ext.suprx",
@@ -41,7 +41,7 @@ MODULES = ("libGL.suprx", "libGLESv2.suprx", "libIMGEGL.suprx", "libgpu_es4_ext.
 SSE_HEADER = "78632498a57bf7e080e84cb8d74c47ce93b204cece77eab79de2908eb8bc92ed"
 TITLE = "UFE3 GXM v2"
 TITLE_ID = "UFDR00001"
-VERSION = "02.24"
+VERSION = "02.25"
 PACKAGE = "ufe3-gxm-v2.vpk"
 
 

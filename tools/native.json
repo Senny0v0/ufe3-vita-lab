@@ -75,7 +75,7 @@
     "sha256": "99c4ed76ad37ca56bce51be561e9434da55538a311d939ae8ab5a1ea54740ad3"
   },
   "device": "507e4ed914f93ca534e699c3206f9f879024b5205c4a08a79aca5c2fb2ed8a2a",
-  "device_version": "02.24",
+  "device_version": "02.25",
   "gxm": "969296c97b5967139eef43c2d6a855d13105b4f696e403072fea5095866e904a",
   "gxm_version": "02.14",
   "handoff-720.patch": {
@@ -109,17 +109,25 @@
         "6d9189e721902471c9cb101a5b7677594b538e1ed74e3b97be012d9e20613621",
         "1cd0fe7e42184b3cc0f3862518bdd0ef71fa518e3a202297b6912b0f7a23c65a"
       ],
+      "ps2xRuntime/include/runtime/gs/gs_cpu_backend.h": [
+        "43b3625b5d181220029eaa287081a18780033f72221ec196ae09e98c58c63a60",
+        "ad02bb49e1d85610f16d0266aa5c8c1d215ff02230ce6ecbf63ba5b6956da37d"
+      ],
       "ps2xRuntime/include/runtime/gs/gs_path1_queue.h": [
         "52214897552072d453a9ee2610dde1ac22dc08a978649d9c1093604bfde9fcbf",
         "cab812b26a45138ee4931aeb22853672304f58ca1069551ae2b027df75809c5f"
       ],
       "ps2xRuntime/include/runtime/gs/gxm_scene.inc": [
         "812ea1bd367b7e44801ee3a36f7a37f2baf9aa08c3bbb9cd986ee0b5eb2518f8",
-        "e555f45530e1d2224da8af84017db613cdad87a7b83446184f4a6d7e62d1e0fa"
+        "3776969a8b5ac2064963b2fff572d8182bd71593fe1560eb6336ddf0ba0c83b8"
       ],
       "ps2xRuntime/include/runtime/gs/ufe_gpu.h": [
         "5702ff830c2ed20a7b029cdb574b62f4fdc3ce7d6f5e39b2869906ab77d45edc",
         "5f7e37847c40f3315807a91aede8cf780c051884fa36029fd711c2a60dd97ba8"
+      ],
+      "ps2xRuntime/include/runtime/vu_replay.h": [
+        "5d4812b5468ff0cd2bad22b43368b3fac3af2ed804237e28b84694f85cf54229",
+        "5dc2efcf43f9eb54e942ef9f0f476294db3a9ce262177e566120a19f41e74eba"
       ],
       "ps2xRuntime/include/worker720.h": [
         "e1566dcc0c8a606d06425c844aa2fe2b2c032205c61945b4a9f76307b7f9bf42",
@@ -127,15 +135,15 @@
       ],
       "ps2xRuntime/src/lib/Kernel/EeScheduler.cpp": [
         "0707c9f9000ffe46c7a6e54c9b9d40e7253c0d6ed32a149a62ee5ada05648007",
-        "b7cedf9a02aa6f31e9d93952427c96c83072fac97bb45221fde20ca47a113d48"
+        "cb5827ddb8919e3dd86f08cbdb0684c85dcb776d8fc4fcfb0495ffb797da9ba6"
       ],
       "ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp": [
         "355acfb390c8d6e2ee95418adae4d7f90d2c30d02f635944a549bf83adf23fee",
-        "e39e461b950a2aca2398d3b5d30b59148273bf47ba7b516476e9ea1227c78af3"
+        "79a655d0c332acb30a955d7fb4b94d40949e91788b9a36919f2e3e6dba53a84b"
       ],
       "ps2xRuntime/src/lib/gs/gs_frontend.cpp": [
         "b05972b65ad1a0f9a316dc43fc9811035abf04248a735a0f98c6c089540c827c",
-        "bb0bb71faac8261ae33d8c6821704c5b6cf9be3bc61dd27d5fce54d4411d2d19"
+        "62e775752038577e5a8b292f9b52e1e59757c0684278a01ce8771df67e4cc6e9"
       ],
       "ps2xRuntime/src/lib/ps2_memory.cpp": [
         "a695a0958b723832547cb85688f60fb57ced1d562b3fa6d8c73829c83ad428f4",
@@ -143,18 +151,22 @@
       ],
       "ps2xRuntime/src/lib/ps2_runtime.cpp": [
         "e3fa44f8d757917128ea8e7891cc2740ecde406c7bf8e723b8be75279df4ea5b",
-        "f904ff935868c39443a1c1172a681b592fd40bd0733cb4689c93fadcfbddf3de"
+        "8866702f17d32f6385ce1b26e982d9e679f3420d652c09567173f42330d4bd73"
       ],
       "ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp": [
         "056c186ad167f230a56a1620f96aecb507e81c1da565c34439a58cb259a2a5ad",
-        "700f964d06a57caddaab115c3e7b7685bdf41d504fca6f8b2d35c2ce656cd3f5"
+        "5a04a6ddfd4d726eaa7e4f7b46fac00db3d140186e4d33a4017a0938b0b27d71"
+      ],
+      "ps2xRuntime/src/lib/ps2_vita_runtime.cpp": [
+        "16eed98859875d6f65eb0f39353b5f6fc9faeafd3984fac2af1269ffdc8b555b",
+        "735c52ef5c5d60390eaaf90a1c064455c33e81a1440737fe621437a05a4b2988"
       ],
       "ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp": [
         "3f693cf8a9e06ac06dae5e9521ed0cde81a2f3dc086a4de29e2d6d98eff6754a",
-        "ca5403de8db5d05d5df56ae9b0d6c1f816b87181d146cd3d592c4f7703a0db59"
+        "193c2f2036f09531d83c16ce5ea8f7e6066a3855d72f3e5b4c4016c270c4da42"
       ]
     },
-    "sha256": "4d935cdc3b9588084a30064e892e11201a3f3dc71d8ef98410b6bcdeb4722e83"
+    "sha256": "5981d68d00d236e65def5b0c4cf7d937320ea451d0313ba5d0ea1da3e2c6e360"
   },
   "native-gxm.patch": {
     "files": {
@@ -192,7 +204,7 @@
   "profile": "95b905a5cc843122a84442f9bc276c2b349e9af51e7c07cd1e676e7bd691640c",
   "stage": "2c141c02248c0e3c7135c6cd665a02bb31ce936d8a287e7dfd087d25613d9c78",
   "stage_count": 190,
-  "v2": "dd23f44c757ff7e12eac99ebb5574ef417b1d0b4a9f94315edae3f768219f5cb",
+  "v2": "2914fedf4b6342d8815b5740c5cd63527c8ba1b3b15dfccc60f074f5641315fe",
   "vita-runtime.patch": {
     "files": {
       "CMakeLists.txt": [
