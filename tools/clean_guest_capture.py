@@ -1,6 +1,6 @@
 """Private Linux VU1 capture from an existing local runner and extracted disc.
 
-Default: scripted, bounded capture using clean_guest_host.py. --interactive
+Default: scripted, bounded capture using tools/clean_guest_host.py. --interactive
 allows a stock graphical Linux runner and checks the resulting inputs only.
 """
 import argparse

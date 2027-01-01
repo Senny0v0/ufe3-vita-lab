@@ -1,6 +1,6 @@
 """Build an isolated arm-vita-eabi archive from locally installed open shaders.
 
-Usage in WSL: python3 build_gpu.py --output ./example/libufe_gpu.a --smoke-link
+Usage in WSL: python3 -B tools/build_gpu.py --output "$work/libufe_gpu.a" --smoke-link
 Link the resulting archive after caller objects, before -lSceGxm_stub -lSceSysmem_stub.
 """
 from __future__ import annotations
@@ -12,7 +12,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+from repo_paths import SRC, VITA2D_LICENSE
+
 SHADERS = ("color_v", "color_f", "texture_v", "texture_f")
 
 
@@ -54,7 +55,7 @@ def shaders(work: Path, backend: str) -> None:
     if xyz:
         # Keep the MIT permission notice linked with the shader data even
         # when the calling build uses --gc-sections.
-        codes["license"] = (HERE / "libvita2d-license.txt").read_bytes().replace(b"\r\n", b"\n") + b"\0"
+        codes["license"] = VITA2D_LICENSE.read_bytes().replace(b"\r\n", b"\n") + b"\0"
     for name, code in codes.items():
         symbol = "gxm_shader_" + name
         size = len(code)
@@ -89,9 +90,9 @@ def build(output: Path, smoke: bool, backend: str = "vita2d") -> None:
         shaders(work, backend)
         cc = ["-std=gnu11", "-O3", "-mcpu=cortex-a9", "-mfpu=neon",
               "-mfloat-abi=hard", "-ffunction-sections", "-fdata-sections",
-              "-Wall", "-Wextra", "-Werror", "-I", HERE, "-I", work]
+              "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", work]
         obj = work / "ufe_gpu.o"
-        run("gcc", *cc, "-c", HERE / "ufe_gpu.c", "-o", obj)
+        run("gcc", *cc, "-c", SRC / "ufe_gpu.c", "-o", obj)
         lib = work / "libufe_gpu.a"
         run("ar", "rcs", lib, obj)
         if smoke:

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import csv
 from collections import defaultdict
-from pathlib import Path
 from statistics import median
+
+from repo_paths import BATTLE_CSV
 
 HEADER = "series,run,variant,tick,us,rgb_changed,slot,flags".split(",")
 BASE = {1: 688, 2: 700}
@@ -69,7 +70,7 @@ def summarize(groups):
 
 
 def main():
-    with Path(__file__).with_name("battle.csv").open(encoding="ascii", newline="") as f:
+    with BATTLE_CSV.open(encoding="ascii", newline="") as f:
         groups = read_runs(f)
     print("Set Build  n    FPS    min    max    delta   111-step delta   P95 ms  steps/s  seconds")
     for group, variant, r in summarize(groups):

@@ -1,15 +1,15 @@
 """Regression checks for the public timing data and analysis."""
 import io
-from pathlib import Path
 import unittest
 
 from analyze import HEADER, measure, read_runs, summarize
+from repo_paths import BATTLE_CSV
 
 
 class AnalysisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with Path(__file__).with_name("battle.csv").open(encoding="ascii", newline="") as f:
+        with BATTLE_CSV.open(encoding="ascii", newline="") as f:
             cls.groups = read_runs(f)
 
     def test_baseline(self):

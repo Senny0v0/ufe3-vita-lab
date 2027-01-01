@@ -1,4 +1,8 @@
-# 掌心再战 · PS Vita 移植进度
+# Hardware progress · 掌心再战
+
+**PS Vita 02.20 reached a textured 3D entrance and exited before the fight.** One run stalled on the white transition. A second reached 83 effective 3D draws before an entrance callback check requested a stop. The local 02.23 build completed the capped Vita3K fight window and awaits a hardware retest.
+
+[Benchmarks and counting rules](docs/BENCHMARKS.md) · [Public 02.20 source](README.md) · [中文首页](README_zh.md)
 
 从标题画面进入主菜单，再选好角色，屏幕上已经能看到带贴图的怪兽。预告片前半段使用四张 PS Vita 实拍照片，分别展示标题、选人和两次怪兽登场。后面的交手与受击画面来自限速 Vita3K 的静态截帧。片中照片的切换速度不代表游戏速度。
 
@@ -18,17 +22,17 @@
 
 随后进入带贴图的怪兽登场镜头。以下统计取画面记录第 1509 到 1569 步之间的时间差。在这 60 次连续更新中，每次可见的画面变化都有独立的刷新时隙和非空的三维绘制记录。耗时 **27.678 秒**，平均每秒 **2.168 张新画面**。间隔中位数为 467.126 毫秒，P95 为 483.739 毫秒。这里统计的是登场镜头，无法据此给出掌机对战帧率。
 
-[复算脚本](intro_timing.py)使用前段的计数差和时长、登场尾段的 60 个相邻时间差，以及两轮限速模拟器的对战耗时。运行无需游戏文件或掌机。它可以重算统计值，无法单独证明某帧的画面内容。
+[复算脚本](tools/intro_timing.py)使用前段的计数差和时长、登场尾段的 60 个相邻时间差，以及两轮限速模拟器的对战耗时。运行无需游戏文件或掌机。它可以重算统计值，无法单独证明某帧的画面内容。
 
 ~~~sh
-python -B intro_timing.py
+python -B tools/intro_timing.py
 ~~~
 
 PSVshellPlus 浮窗中 FPS 旁边的百分比取自 CPU 统计。GXM 提交、同步和颜色读回的耗时也无法直接换算为硬件 GPU 使用率。当前没有可靠的真机 GPU 忙碌率读数。
 
 ## 电脑上的限速测试
 
-预告片的对战截帧来自 [02.14 固定场景](README.md)。02.20 和 02.23 在同一场景下都能完成这条路线。电脑使用 Vulkan、1 倍分辨率和垂直同步，进程上限 1.5 个逻辑核，游戏工作线程的目标占空比为 22.5%。这个条件用于对照，不会精确复现掌机性能。
+预告片的对战截帧来自 [02.14 固定场景](docs/BENCHMARKS.md#0214-gxm-reference)。02.20 和 02.23 在同一场景下都能完成这条路线。[限速设置与历史对照](docs/BENCHMARKS.md)说明了主机负载和取样方式。这个条件用于对照，不会精确复现掌机性能。
 
 ### 02.20 公开版本对应的限速测试
 
@@ -44,4 +48,4 @@ PSVshellPlus 浮窗中 FPS 旁边的百分比取自 CPU 统计。GXM 提交、�
 
 先确认能否看到双方连续出招、命中和计时变化。再把显示更新、输入进度和实际耗时放在同一个对战区间内比较，逐步缩短帧间隔。
 
-公开构建脚本对应 02.20。这里记录的是开发进度，后续测试程序和游戏素材不随文档提供。[返回项目首页](README.md) · [交流与协作](CONTRIBUTING.md)
+公开构建脚本对应 02.20。这里记录的是开发进度，后续测试程序和游戏素材不随文档提供。[返回中文首页](README_zh.md) · [交流与协作](CONTRIBUTING.md)

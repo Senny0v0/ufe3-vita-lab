@@ -17,8 +17,8 @@ import tarfile
 import tempfile
 
 from clean_guest import TOOLS, aggregate, digest, require, verify_sources
+from repo_paths import NATIVE_MANIFEST, PATCHES, ROOT
 
-HERE = Path(__file__).resolve().parent
 ROOTS = ("CMakeLists.txt", "ps2xRuntime/CMakeLists.txt", "ps2xRuntime/cmake",
          "ps2xRuntime/include", "ps2xRuntime/src/lib", "ps2xRuntime/src/main.cpp",
          "ps2xIOP/CMakeLists.txt", "ps2xIOP/include", "ps2xIOP/src")
@@ -67,7 +67,7 @@ def extract(tools: Path, stage: Path):
 
 
 def overlay(folder: Path, patch: str, manifest: dict):
-    data = (HERE / patch).read_bytes().replace(b"\r\n", b"\n")
+    data = (PATCHES / patch).read_bytes().replace(b"\r\n", b"\n")
     require(hashlib.sha256(data).hexdigest() == manifest["sha256"], f"Patch changed: {patch}")
     for name, (before, _) in manifest["files"].items():
         path = folder / name
@@ -80,10 +80,10 @@ def overlay(folder: Path, patch: str, manifest: dict):
 
 def prepare(game: Path, work: Path):
     tools = game / "tools/PS2Recomp"
-    require(not any(work.is_relative_to(p) or p.is_relative_to(work) for p in (game, HERE)),
+    require(not any(work.is_relative_to(p) or p.is_relative_to(work) for p in (game, ROOT)),
             "Choose a separate work directory outside the two source trees")
     verify_sources(game, tools)
-    meta = json.loads((HERE / "native.json").read_text(encoding="utf8"))
+    meta = json.loads(NATIVE_MANIFEST.read_text(encoding="utf8"))
     stage = work / "native"
     profile = work / "profile/source"
     for p in (work / "profile", stage, profile):
@@ -119,7 +119,7 @@ def prepare(game: Path, work: Path):
     require(fingerprint(profile) == (21, meta["device"]),
             "Expected the 02.20 source profile. Use a fresh directory for each version.")
     for name in ("vita-runtime.patch", "battle-710.patch", "native-gxm.patch", "handoff-720.patch"):
-        raw = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
+        raw = (PATCHES / name).read_bytes().replace(b"\r\n", b"\n")
         require(hashlib.sha256(raw).hexdigest() == meta[name]["sha256"], f"Changed patch {name}")
     print("Verified 02.20 runtime with GXM (12 C++ files and 9 headers/includes).", flush=True)
     return stage, profile

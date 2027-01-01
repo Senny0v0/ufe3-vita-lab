@@ -1,3 +1,6 @@
+/.gitignore text eol=lf
+/.gitattributes text eol=lf
+*.jpg binary
 *.patch -text
 *.py text eol=lf
 *.cpp text eol=lf

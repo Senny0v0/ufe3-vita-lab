@@ -6,6 +6,13 @@ Open an issue titled `UFE3 port coordination — <platform>`. Share a public pro
 
 如果你已经在移植奥斗 3，可以直接发 Issue，写明目标平台、技术路线、可复核的进度，以及希望一起解决的一个问题。只需要公开项目链接或技术说明。
 
+## Choose a starting point
+
+- **Hardware exit.** In [handoff-720.patch](patches/handoff-720.patch), follow `intro719::examine` to the guarded stop and compare it with `intro719::Watch`. Report the decision, pad-read count and last draw. Keep RAM contents and addresses private.
+- **GXM handoff.** Start with [ufe_gpu_end](src/ufe_gpu.c) and the [synthetic worker test](src/test_worker720.cpp). Measure waiting and pixel copying separately. See the [patch replay and host test](BUILD.md#test-the-worker-without-a-device).
+- **VU1.** Test the helpers in [vu_scalar_fast.py](tools/vu_scalar_fast.py) against synthetic inputs before changing the [fold pass](tools/vu_fold.py). Preserve the scalar fallback and per-lane flags.
+- **Timing.** Review [the measurement rules](docs/BENCHMARKS.md) and [parser tests](tools/test_analyze.py) before adding a series. Keep [historical data](data/battle.csv) separate from PS Vita measurements.
+
 ## Work that can start now
 
 | Topic | First useful contribution | Acceptance check |
@@ -21,7 +28,14 @@ Any sample geometry or textures must be original. These tasks can be discussed w
 
 1. Name the build and one isolated change. Describe the scene, control sequence, measurement window, and whether the host was capped.
 2. Report the number of independent launches, median, full range, per-run P95, game steps/s and observed defects. Include a control run. Keep diagnostic runs that suppress rendering separate.
-3. For changes to source or documentation, run `python -B test_gxm.py`, `python -B test_analyze.py` and `python -B analyze.py`. Explain any change to existing results.
+3. For changes to source or documentation, run all four checks from the repository root and explain any change to existing results.
+
+```sh
+python -B tools/test_gxm.py
+python -B tools/test_analyze.py
+python -B tools/intro_timing.py
+python -B tools/analyze.py
+```
 
 ## Keep reports small and safe
 

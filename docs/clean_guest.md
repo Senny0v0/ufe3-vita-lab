@@ -1,4 +1,11 @@
-# 从自备日版原盘生成本地 runner 和 VU1 输入
+# Prepare private runner and VU1 inputs · 自备原盘与本地构建
+
+Start at the **lab repository root** in a Linux Bash session. Use Python 3.10+, Git, Clang, lld, CMake 3.21+, Ninja and raylib build dependencies on an x86-64-v3 host. All generated files belong in a separate private workspace. Keep the same shell for the [ARM build](../BUILD.md).
+
+1. Check out both pinned revisions. `helpers` is the lab's `tools/` directory. `tools` is the upstream PS2Recomp checkout. Stop after the second checkout for the source-only replay in the build guide.
+2. Place your own Japanese release files under `$game/disc/` with original names and directory structure. Prelink once. For existing output use the read-only checks instead.
+3. Build the Linux runner in a fresh checkout. The upstream rebuild script replaces generated files. Keep `vu1aot/images/` free of binary captures at this stage.
+4. Build the private headless runner and capture inputs to a new directory. Validate the three selected VU1 images before returning to [BUILD.md](../BUILD.md). Interactive capture is optional.
 
 本文覆盖 01.18 基线和后续 3D 对战分支共用的前置步骤。每个构建者在自己的 Linux 或 WSL 工作区生成游戏相关文件。完成后有一份本地 runner 源码树、59 个预链接 ERX 模块和可复核的 VU1 输入。掌机端运行时、ARM 编译及 VPK 打包另行处理。
 
@@ -6,12 +13,12 @@
 
 使用支持 x86-64-v3 的 Linux 主机、Python 3.10 或更高版本、Git、Bash、Clang 与 lld、CMake 3.21 或更高版本、Ninja 和 raylib 的 Linux 编译依赖。建议在 Linux 本地文件系统操作。首次 CMake 配置会获取依赖，可使用已有的 FetchContent 缓存。相关上游 CMake 指定了 raylib 5.5、ELFIO Release_3.12、toml11 v4.4.0、fmt 12.1.0、libdwarf v2.2.0、rabbitizer 1.14.3、nlohmann_json v3.11.3。
 
-从本说明所在目录开始，在同一个 Bash 会话中依次执行。工作目录应为空，单独保留自备原盘和存档。上游 `rebuild.sh` 会删除并重建 `work/output`、`erx/step2/gen` 及 runner 内若干文件。
+从本项目仓库根目录开始，在同一个 Bash 会话中依次执行。工作目录应为空，单独保留自备原盘和存档。上游 `rebuild.sh` 会删除并重建 `work/output`、`erx/step2/gen` 及 runner 内若干文件。
 
 ```bash
 set -euo pipefail
 umask 077
-helpers=$(pwd -P)
+helpers="$(pwd -P)/tools"
 work=$(mktemp -d "$HOME/ufe3-private.XXXXXXXX")
 game="$work/ufe3-recomp"
 tools="$game/tools/PS2Recomp"
@@ -75,7 +82,7 @@ python3 -B "$helpers/clean_guest.py" runner --root "$game" --host-build "$tools/
 
 ## 4. 无窗口采集与验证
 
-`clean_guest_host.py` 读取本地 Ninja 链接命令和编译数据库，只在新的私有目录内生成两份修改过的原生实现和独立可执行文件。默认重编 `ps2_runtime.cpp` 与 `Kernel/EeScheduler.cpp`。上游补丁已有 `PS2X_PAD_SCRIPT` 与 `PS2X_VU1_DUMP_DIR`，其自带 `run_headless.sh` 使用 KWin 和 Xwayland。这里直接省去窗口和音频初始化，在同一线程驱动调度器，固定日历并为每个 VBlank 输出场景编号。仅使用自己构建并信任的编译数据库和可执行文件。
+[clean_guest_host.py](../tools/clean_guest_host.py) 读取本地 Ninja 链接命令和编译数据库，只在新的私有目录内生成两份修改过的原生实现和独立可执行文件。默认重编 `ps2_runtime.cpp` 与 `Kernel/EeScheduler.cpp`。上游补丁已有 `PS2X_PAD_SCRIPT` 与 `PS2X_VU1_DUMP_DIR`，其自带 `run_headless.sh` 使用 KWin 和 Xwayland。这里直接省去窗口和音频初始化，在同一线程驱动调度器，固定日历并为每个 VBlank 输出场景编号。仅使用自己构建并信任的编译数据库和可执行文件。
 
 ```bash
 python3 -B "$helpers/clean_guest_host.py" --tools "$tools" --out "$work/headless"
@@ -96,7 +103,7 @@ python3 -B "$helpers/clean_guest_capture.py" --root "$game" \
 
 ## 5. 交给 ARM 构建
 
-完成前四节后，返回 [02.20 构建说明](BUILD.md) 的 ARM 步骤。01.18 基线和 02.20 对战包使用同一应用 ID `UFDR00001`，以 `ux0:data/UFEV00001/game/SLPS_254.41` 为默认启动路径。`native_gxm.py` 已包含重建 01.18 原生层的流程，无需作者原有的临时目录或旧测试包。
+完成前四节后，返回 [02.20 构建说明](../BUILD.md) 的 ARM 步骤。01.18 基线和 02.20 对战包使用同一应用 ID `UFDR00001`，以 `ux0:data/UFEV00001/game/SLPS_254.41` 为默认启动路径。[native_gxm.py](../tools/native_gxm.py) 已包含重建 01.18 原生层的流程，无需作者原有的临时目录或旧测试包。
 
 - 掌机端使用 VitaSDK、sse2neon v1.9.1、raylib-vita、SDL2/PVR 等本地依赖。原生目标使用 Cortex-A9，Unity 批量为 4。`sub_0033ADF8_0x33adf8.cpp` 与 `sub_00343990_0x343990.cpp` 分开以 `-marm -O1 --param=ggc-min-expand=20` 编译，并跳过 Thumb 预编译头。
 - 打包需要本地提供 `libgpu_es4_ext.suprx`、`libIMGEGL.suprx`、`libGLESv2.suprx`、`libpvrPSP2_WSEGL.suprx` 和 `libGL.suprx`。这五个模块以及预链接 ERX 只供本地打包使用。
@@ -109,7 +116,7 @@ python3 -B "$helpers/clean_guest.py" vu1 --capture "$work/capture/vu1_capture" \
 
 ## 6. 公开仓库边界
 
-公开仓库应按清单只纳入手写的构建脚本、文档、测试和可再分发的原生改动。私有工作目录必须放在公开仓库之外。除原盘和 `disc/` 外，还须排除以下内容。
+公开仓库应按清单只纳入手写的构建脚本、文档、已审阅的真机照片、匿名测量数据、测试和可再分发的原生改动。私有工作目录必须放在公开仓库之外。除原盘和 `disc/` 外，还须排除以下内容。
 
 - `work/output/`、`erx/out/`、`erx/step2/{cfg,wrap,gen,out}/`、`erx/step3/out/`、`ps2xRuntime/src/runner/`、生成头文件、注册表、绑定表、导出名和反汇编。
 - `vu1aot/images/`、`vu1aot/out/`、`vu1_capture/`、由微程序生成的 C++、各类对象、库、构建缓存、响应文件、ELF、VPK、`eboot.bin`、`*.suprx`。

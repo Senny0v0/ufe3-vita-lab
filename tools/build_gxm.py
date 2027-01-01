@@ -1,6 +1,6 @@
 """Build a private 02.20 device test from two pinned checkouts and local inputs.
 
-Run native_gxm.py alone to audit the source patches without a disc or SDK.
+Run tools/native_gxm.py alone to audit the source patches without a disc or SDK.
 This entry point never installs, deploys, contacts a device or runs the game.
 """
 from __future__ import annotations
@@ -20,12 +20,20 @@ import zipfile
 from clean_guest import (VU, check_disc, check_elf, check_runner, check_vu, digest,
                          erx_sources, nonempty, require)
 from link_gxm import ARCH, GXX, compile_args, compile_profile, database, link, link_command
-from native_gxm import HEADERS, HERE, prepare
+from native_gxm import HEADERS, prepare
+from repo_paths import NATIVE_MANIFEST, SRC, TOOLS_DIR, VITA2D_LICENSE
 from vu_flag_fifo import fifo
 from vu_events import specialize
 from vu_fold import fold
 from vu_scalar_fast import optimize
 
+
+# Keep the cache keys portable when the checkout moves.
+VU_RULE_INPUTS = (
+    TOOLS_DIR / "vu_flag_fifo.py", TOOLS_DIR / "vu_events.py", TOOLS_DIR / "vu_fold.py",
+    TOOLS_DIR / "vu_scalar_fast.py", TOOLS_DIR / "link_gxm.py", TOOLS_DIR / "build_gpu.py",
+    TOOLS_DIR / "repo_paths.py", NATIVE_MANIFEST, SRC / "ufe_gpu.c", SRC / "ufe_gpu.h", VITA2D_LICENSE,
+)
 
 MODULES = ("libGL.suprx", "libGLESv2.suprx", "libIMGEGL.suprx", "libgpu_es4_ext.suprx",
            "libpvrPSP2_WSEGL.suprx")
@@ -116,8 +124,7 @@ def vu1(game: Path, capture: Path, build: Path, out: Path):
     stamp = out / "manifest.json"
     rules = {"sources": VU, "generator": digest(generator), "rule": digest(Path(__file__)),
              "compile": entry["command"], "compiler": sp.check_output([GXX, "--version"], text=True),
-             **{f: digest(HERE / f) for f in ("vu_flag_fifo.py", "vu_events.py", "vu_fold.py",
-                                                "vu_scalar_fast.py", "link_gxm.py", "native.json", "build_gpu.py", "ufe_gpu.c", "ufe_gpu.h", "libvita2d-license.txt")}}
+             **{path.name: digest(path) for path in VU_RULE_INPUTS}}
     if stamp.is_file() and obj.is_file() and json.loads(stamp.read_text())["rules"] == rules:
         check_vu(capture, out)
         return obj

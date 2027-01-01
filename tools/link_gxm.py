@@ -11,7 +11,8 @@ import struct
 import subprocess as sp
 
 from clean_guest import BOOT, check_elf, digest, nonempty, require
-from native_gxm import HERE, fingerprint
+from native_gxm import fingerprint
+from repo_paths import NATIVE_MANIFEST, SRC
 
 GXX = "arm-vita-eabi-g++"
 ARCH = ("-mtune=cortex-a9", "-march=armv7-a", "-mfpu=neon", "-mfloat-abi=hard")
@@ -50,7 +51,7 @@ def guard_definitions(boot: Path):
 
 
 def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, boot: Path):
-    manifest = json.loads((HERE / "native.json").read_text(encoding="utf8"))
+    manifest = json.loads(NATIVE_MANIFEST.read_text(encoding="utf8"))
     require(fingerprint(overlay) == (21, manifest["device"]), "Unverified overlay")
     guards = guard_definitions(boot)
     sources = {Path(p) for p in manifest["battle-710.patch"]["files"] if p.endswith(".cpp")}
@@ -139,7 +140,7 @@ def verify_symbols(elf: Path):
 def link(build: Path, replacements: dict, vu_obj: Path, dest: Path):
     dest.mkdir(parents=True, exist_ok=True)
     check_elf(vu_obj, machine=40, elf_class=1, kinds=(1,))
-    src = HERE / "display.cpp"
+    src = SRC / "display.cpp"
     display = dest / "display.o"
     sp.run([GXX, "-std=gnu++20", "-O3", *ARCH, "-DPLATFORM_VITA", "-Wno-attributes",
             "-DPS2_DIRECT_PROFILE", "-DPS2_MANUAL_KEYS", "-DPS2_PAD_PACKET", "-c", src, "-o", display],
