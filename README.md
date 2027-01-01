@@ -63,6 +63,8 @@ Built on [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) and [PS2Recomp](
 
 This independent project has no official affiliation with Sony, the game’s rights holders or the upstream maintainers. It distributes no game assets, generated game code, console modules, keys or installable game.
 
+---
+
 The verification standard below applies to public builds. Local experiments such as 02.23 are tracked separately.
 
-> Tooling note: Developed with AI-assisted tooling; all builds are verified on Vita3K and PS Vita hardware.
+> Tooling note: Developed with AI-assisted tooling (OpenAI Codex); all builds are verified on Vita3K and PS Vita hardware.
