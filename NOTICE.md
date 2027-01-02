@@ -1,6 +1,6 @@
 # Source credits and license
 
-This directory contains source changes for build 02.20. The new changes and build utilities here are distributed under the [GNU General Public License, version 3](LICENSE), without warranty. Existing copyright notices, license grants and additional permissions on upstream files remain in effect.
+This directory contains the source changes through build 02.25, including the 02.20 baseline. The new changes and build utilities here are distributed under the [GNU General Public License, version 3](LICENSE), without warranty. Existing copyright notices, license grants and additional permissions on upstream files remain in effect.
 
 | Source | Contributions used here |
 | --- | --- |

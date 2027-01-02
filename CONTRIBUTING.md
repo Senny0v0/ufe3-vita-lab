@@ -8,21 +8,30 @@ Open an issue titled `UFE3 port coordination — <platform>`. Share a public pro
 
 ## Choose a starting point
 
-- **Hardware exit.** In [handoff-720.patch](patches/handoff-720.patch), follow `intro719::examine` to the guarded stop and compare it with `intro719::Watch`. Report the decision, pad-read count and last draw. Keep RAM contents and addresses private.
-- **GXM handoff.** Start with [ufe_gpu_end](src/ufe_gpu.c) and the [synthetic worker test](src/test_worker720.cpp). Measure waiting and pixel copying separately. See the [patch replay and host test](BUILD.md#test-the-worker-without-a-device).
-- **VU1.** Test the helpers in [vu_scalar_fast.py](tools/vu_scalar_fast.py) against synthetic inputs before changing the [fold pass](tools/vu_fold.py). Preserve the scalar fallback and per-lane flags.
-- **Timing.** Review [the measurement rules](docs/BENCHMARKS.md) and [parser tests](tools/test_analyze.py) before adding a series. Keep [historical data](data/battle.csv) separate from PS Vita measurements.
+The [02.25 hardware measurements](docs/BENCHMARKS.md#ps-vita-hardware-0225) cover one 128-step fight. Use the [host tests](BUILD.md#test-the-worker-without-a-device) for correctness. A synthetic benchmark and a clear hypothesis are useful even without a Vita.
 
-## Work that can start now
+### GS graphics preparation
 
-| Topic | First useful contribution | Acceptance check |
-|---|---|---|
-| Frame-time analysis | Add a short synthetic trace with two changes in one slot, a long stall and a missing guest step | Test last-change counting, elapsed wall time and rejection of incomplete windows |
-| VU1 arithmetic | Compare a small, original ARM arithmetic kernel against a scalar reference | Include zeros, denormals, overflow and lane masks. Report differing lanes and the compiler flags |
-| GXM rendering | Draw two synthetic, overlapping textured triangles on a small target using code you can share | Compare depth ordering, alpha and palette invalidation with a reference. Report submission and synchronization costs separately |
-| Hardware timing | Propose a repeatable way to measure frame changes and real elapsed time on a Vita | Document clocks, scene boundaries and whether sleeps are included. Hardware results belong in their own series |
+**588.8 ms median.** Start in the [native v2 patch](patches/native-gxm-v2.patch) at `GS::processGIFPacket` and `GS::processNativePackedGIFPacket`. Both scopes include the state lock. Separate time waiting for that lock from GIF parsing, geometry preparation and CPU fallback work. Report counts and timings before choosing a change.
 
-Any sample geometry or textures must be original. These tasks can be discussed without access to a private game dump or a Vita. Please open a short design issue before contributing third-party code.
+- Eliminate one CPU fallback, cache a color lookup table (CLUT) or decoded texture, or batch adjacent compatible draws.
+- Use original test geometry and palettes. Check palette invalidation, alpha ordering and buffer lifetime across three slots. Compare draw counts and fallback counts on the same input.
+
+### EE execution
+
+**326.0 ms median.** Trace the [EE scheduler and dispatch path](patches/native-gxm-v2.patch) near `ufeDispatchTarget`. Identify one dependency that serializes the worker. Measure dispatch, waits and runnable work separately before offloading an independent task to another core.
+
+- Test with delayed consumers using [test_worker720.cpp](src/test_worker720.cpp). Verify FIFO ordering, event visibility and completion with lost wakeups.
+- Compare wall time and worker counters. Keep the guest event order, correct input handoff and scheduled exit. Include failed runs.
+
+### VIF1 and VU1 on ARM NEON
+
+**267.6 ms median.** Start with a single unpack format in [ufe_stream.h](src/ufe_stream.h) or a math operation from [vu_scalar_fast.py](tools/vu_scalar_fast.py). Implement a Cortex-A9 NEON path with a portable scalar reference.
+
+- Use synthetic inputs covering unaligned tails, signed zeros, subnormals, overflow and partial lane masks. Compare lane results and flags where applicable.
+- Extend [test_stream.cpp](src/test_stream.cpp) for unpack changes. Report the compiler flags, iterations, throughput and any disagreement with the reference.
+
+[Open a focused issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new) with the target, baseline and proposed test. Check with maintainers before including third-party code.
 
 ## Reporting one experiment
 

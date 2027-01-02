@@ -101,17 +101,19 @@ python3 -B "$helpers/clean_guest_capture.py" --root "$game" \
   --output "$work/interactive" --interactive
 ```
 
-## 5. 交给 ARM 构建
+## 5. ARM build · 交给 ARM 构建
 
-完成前四节后，返回 [02.20 构建说明](../BUILD.md) 的 ARM 步骤。01.18 基线和 02.20 对战包使用同一应用 ID `UFDR00001`，以 `ux0:data/UFEV00001/game/SLPS_254.41` 为默认启动路径。[native_gxm.py](../tools/native_gxm.py) 已包含重建 01.18 原生层的流程，无需作者原有的临时目录或旧测试包。
+After step 4 return to the [02.25 build guide](../BUILD.md). Keep the same private workspace. The example below validates the compiled VU1 objects after the ARM build.
+
+完成前四节后，返回 [02.25 构建说明](../BUILD.md) 的 ARM 步骤。01.18 基线和 02.25 对战包使用同一应用 ID `UFDR00001`，以 `ux0:data/UFEV00001/game/SLPS_254.41` 为默认启动路径。[native_gxm.py](../tools/native_gxm.py) 已包含重建 01.18 原生层的流程，无需作者原有的临时目录或旧测试包。
 
 - 掌机端使用 VitaSDK、sse2neon v1.9.1、raylib-vita、SDL2/PVR 等本地依赖。原生目标使用 Cortex-A9，Unity 批量为 4。`sub_0033ADF8_0x33adf8.cpp` 与 `sub_00343990_0x343990.cpp` 分开以 `-marm -O1 --param=ggc-min-expand=20` 编译，并跳过 Thumb 预编译头。
 - 打包需要本地提供 `libgpu_es4_ext.suprx`、`libIMGEGL.suprx`、`libGLESv2.suprx`、`libpvrPSP2_WSEGL.suprx` 和 `libGL.suprx`。这五个模块以及预链接 ERX 只供本地打包使用。
-- `r720` 依次采用 FIFO、延迟事件、FMAC 合并、标量辅助函数优化。只为选定的三张镜像运行上游 `vu1aot/vu1aot.py`，每份生成报告都要求 `unsupported pairs 0`。ARM 生成器保留原始输入摘要，逐个编译后以 `arm-vita-eabi-g++ -r` 合并成 `compiled.o`。包含 `manifest.json` 后可用以下命令再次校验。对象检查仅确认 ELF 类型、输入摘要和本地清单中的对象摘要。
+- 当前版本依次采用 FIFO、延迟事件、FMAC 合并、标量辅助函数优化。只为选定的三张镜像运行上游 `vu1aot/vu1aot.py`，每份生成报告都要求 `unsupported pairs 0`。ARM 生成器保留原始输入摘要，逐个编译后以 `arm-vita-eabi-g++ -r` 合并成 `compiled.o`。包含 `manifest.json` 后可用以下命令再次校验。对象检查仅确认 ELF 类型、输入摘要和本地清单中的对象摘要。
 
 ```bash
 python3 -B "$helpers/clean_guest.py" vu1 --capture "$work/capture/vu1_capture" \
-  --compiled "$work/arm-gxm-720/vu1-arm-scalar"
+  --compiled "$work/arm-gxm-v2/vu1-arm-scalar"
 ```
 
 ## 6. 公开仓库边界

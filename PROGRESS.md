@@ -1,20 +1,30 @@
-# Hardware progress · 掌心再战
+# Hardware progress · 真机进展
 
-**PS Vita 02.20 reached a textured 3D entrance and exited before the fight.** One run stalled on the white transition. A second reached 83 effective 3D draws before an entrance callback check requested a stop. The local 02.23 build completed the capped Vita3K fight window and awaits a hardware retest.
+[Project overview](README.md) · [Hardware measurements](docs/BENCHMARKS.md#ps-vita-hardware-0225) · [中文首页](README_zh.md) · [Help wanted](CONTRIBUTING.md#choose-a-starting-point)
 
-[Benchmarks and counting rules](docs/BENCHMARKS.md) · [Public 02.20 source](README.md) · [中文首页](README_zh.md)
+## 02.25 on a physical PS Vita
 
-从标题画面进入主菜单，再选好角色，屏幕上已经能看到带贴图的怪兽。预告片前半段使用四张 PS Vita 实拍照片，分别展示标题、选人和两次怪兽登场。后面的交手与受击画面来自限速 Vita3K 的静态截帧。片中照片的切换速度不代表游戏速度。
+The native GXM v2 profile completed **128 scripted 3D fight steps in 129.48 s (0.989 steps/s)** on one PS Vita. The checker validated 129 consecutive submission boundaries at ticks 1668–1796, input handoff at 1805 and a normal stop at 1865. This establishes a complete test segment. Playable speed, full matches and repeatability remain open.
 
-**目前真机可以看到 3D 登场，尚未验证完整对战。** 预告片中的 30 帧/秒是开发目标。
+| Build | Evidence from hardware |
+| --- | --- |
+| 02.20 | One run stalled on a white transition. Another reached a textured entrance, then stopped at an empty callback. The last 60 entrance updates ran at 2.17 FPS. |
+| 02.24 | An earlier run stopped after tick 1582. In a later run, input progress stalled at 1666 while submissions continued. Neither produced a valid combat window. |
+| **02.25 Profile** | GXM kept 3D color on the GPU, with **0 ms CPU color merge**. All 200 app samples read **444 / 222 / 166 MHz** for CPU / GPU / XBAR. Startup logging failed, so bus speed and setter results remain unknown. |
 
-## PS Vita 真机
+The biggest costs in the 60-sample combat window were GS graphics preparation (**588.8 ms**), EE execution (**326.0 ms**) and VIF1/VU1 math (**267.6 ms**). GXM submission took **38.1 ms** and display work **8.9 ms**. These per-stage medians can overlap. CPU core 2 reached **98.85%** busy during one sampled interval. GPU utilization was not measured.
 
-| 版本 | 观察结果 |
-|---|---|
-| 02.18 | 进入 3D 登场，出现带贴图的模型，随后停止更新 |
-| 02.20 | 一轮在白色过场时停住。另一次通过该位置，完成 83 次有效三维绘制，在登场末尾遇到空回调后保护性退出 |
-| 02.23 | 已装到测试机。新增特定空回调的一次性返回实验、前台白屏采样与绘图分段计时。实际能否继续交手仍待验证 |
+### Next hardware checks
+
+1. Repeat the same route at fixed settings and record both completions and early exits. Verify distinct displayed images separately from the submission count.
+2. Split the GS stage into parsing, synchronization, CPU fallback and geometry work. Compare one change at a time against the same 128-step window.
+3. Recheck the fast build separately. Earlier capped Vita3K trials exposed an intermittent stall and an unresolved EE entry. Emulator results cannot predict a Vita frame rate.
+
+## 真机记录
+
+02.25 计时版在真机上跑完了 128 步脚本对战，耗时 **129.48 秒**，平均 **0.989 步/秒**。第 1805 步交还手柄，第 1865 步正常退出。CPU、GPU、XBAR 的应用读数为 **444 / 222 / 166 MHz**，CPU 颜色合并耗时为 **0 ms**。下一步要复测稳定性，分开测量 GS 准备、锁等待和回退绘制，并核对实际显示帧率。
+
+预告片前半段使用 PS Vita 真机实拍，展示标题、选人和带贴图的 3D 登场。交手和受击截帧来自限速 Vita3K。预告片的剪辑速度不能代表真机性能。目标仍是正常游戏速度下的 30 FPS。
 
 ### 为什么同一版会出现十几帧和两帧
 
@@ -42,10 +52,4 @@ PSVshellPlus 浮窗中 FPS 旁边的百分比取自 CPU 统计。GXM 提交、�
 
 - 首轮显示了 128 次独立更新，耗时 123.828 秒。51 次输入采样中有一次与游戏时钟相差一步，这一轮只用来核对画面和流程。
 - 复测时 54 次输入采样均与游戏时钟对齐。128 次独立更新耗时 131.728 秒，约 **0.972 帧/秒**。第 1800 步交给手柄，第 1860 步正常结束。
-- 两轮各有 373 条绘制记录与基准匹配，三处关键画面也逐字节一致。模拟器没有触发真机遇到的空回调，仍需在掌机验证。测试期间电脑也在处理预告片素材，不能据此推算版本提速。
-
-## 下一次实机测试
-
-先确认能否看到双方连续出招、命中和计时变化。再把显示更新、输入进度和实际耗时放在同一个对战区间内比较，逐步缩短帧间隔。
-
-公开构建脚本对应 02.20。这里记录的是开发进度，后续测试程序和游戏素材不随文档提供。[返回中文首页](README_zh.md) · [交流与协作](CONTRIBUTING.md)
+- 两轮各有 373 条绘制记录与基准匹配，三处关键画面也逐字节一致。这两次限速测试没有触发当时真机遇到的空回调。测试期间电脑也在处理预告片素材，不能据此推算版本提速。

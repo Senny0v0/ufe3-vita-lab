@@ -2,33 +2,44 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-An experimental PS Vita port of the PS2 game *Ultraman Fighting Evolution 3* (`SLPS-25441`).
+A real **PS Vita completed all 128 steps of a scripted 3D fight** in *Ultraman Fighting Evolution 3* (Japanese PS2 release, `SLPS-25441`). Build **02.25 Profile** took **129.48 s**. Combat still advances about one step per second. Our goal is 30 distinct frames per second at normal game speed.
 
-The runtime uses [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) for static recompilation and native `sceGxm` for 3D rendering.
-
-## On PS Vita hardware
-
-| Title screen | Character select | Textured 3D entrance |
-| :---: | :---: | :---: |
-| [![Title screen on a PS Vita](docs/images/vita-title.jpg)](docs/images/vita-title.jpg) | [![Character selection on a PS Vita](docs/images/vita-select.jpg)](docs/images/vita-select.jpg) | [![Textured opponent entering the scene on a PS Vita](docs/images/vita-entrance.jpg)](docs/images/vita-entrance.jpg) |
-
-All three photos show a physical PS Vita. Select a photo to see the full image.
+This experimental port uses [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) for static recompilation. The native `sceGxm` renderer keeps the 3D color surface on the GPU through composition and display.
 
 ## Current status
 
-| Platform and build | Last verified milestone | Measured speed |
-| --- | --- | --- |
-| **PS Vita · 02.20** (public) | Title, menu, character select and textured 3D entrance. The run exited before combat. | **2.17 FPS** over the last 60 entrance updates |
-| **Capped Vita3K · 02.23** (local diagnostic) | Completed a 128-step fight segment with attacks and hit reactions. Hardware retest pending. | **0.97 FPS** across that segment |
+| PS Vita hardware · 02.25 Profile | Verified result |
+| --- | --- |
+| Scripted 3D fight | **128 steps in 129.48 s · 0.989 steps/s**. Input handoff at tick 1805, normal exit at 1865. |
+| Zero-readback GXM v2 | **0 ms** CPU VRAM color merge. The GPU composites the 3D and CPU layers. |
+| App clock readings | **444 / 222 / 166 MHz** for CPU / GPU / XBAR across all 200 samples. |
 
-**Our goal is playable combat at 30 FPS on PS Vita.** We have no hardware combat FPS yet. The two rows measure different scenes. See [test progress](PROGRESS.md) and [benchmarks](docs/BENCHMARKS.md) for the 02.20 emulator runs and counting rules.
+One hardware run passed the [fight checker](tools/check_fight.py). The rate measures guest progress. Distinct displayed FPS, GPU utilization and full-match stability remain unverified. [Measurement details](docs/BENCHMARKS.md#ps-vita-hardware-0225) · [Test history](PROGRESS.md)
 
-## Architecture and known bottlenecks
+## Where combat time goes
 
-- **CPU.** The Vita runs statically recompiled Emotion Engine (EE) code and ahead-of-time VU1 code. [Scalar floating-point helpers](tools/vu_scalar_fast.py) handle operand normalization, result flags and lane masks. Geometry transforms and graphics command preparation still consume CPU time.
-- **GPU.** The [GXM integration](patches/native-gxm.patch) routes eligible textured triangles with depth testing to a 640 × 224 offscreen target. The CPU still draws parts of the HUD and effects. Background gaps, lighting, fog, alpha edges and texture perspective need work.
-- **Frame handoff.** [`ufe_gpu_end`](src/ufe_gpu.c) finishes the scene, waits for the GPU and copies color data back. The [worker](patches/handoff-720.patch) must finish readback before it releases the buffer. We need separate timings for submission, waiting and copying.
-- **Hardware blocker.** A null indirect call near the end of the entrance triggered a guarded stop. Another run stalled on a white transition. The capped emulator completed the fight route. We have yet to isolate the first point where the two platforms diverge.
+| Hardware stage | Median |
+| --- | ---: |
+| GS geometry and graphics preparation | **588.8 ms** |
+| EE game logic and scheduling | **326.0 ms** |
+| VIF1 unpack and VU1 math | **267.6 ms** |
+| GXM submission | 38.1 ms |
+| Display scaling and presentation | 8.9 ms |
+| CPU VRAM color merge | 0 ms |
+
+These are 60 samples at ticks 1722–1781, with no skipped ticks. Work on different threads overlaps. The GXM figure measures submission on the CPU. During combat, CPU core 2 peaked at **98.85%** busy over a sampling interval. The single EE worker accounted for **81.53%** of the four tracked threads’ combined counter deltas.
+
+## Help wanted
+
+1. **[GS graphics preparation](CONTRIBUTING.md#gs-graphics-preparation)** — Separate lock waits from parsing and raster work. Eliminate a CPU fallback, cache color lookup tables (CLUTs) and textures, or batch compatible draws.
+2. **[EE execution](CONTRIBUTING.md#ee-execution)** — Profile the single-threaded critical path and move independent work to another core while preserving event order.
+3. **[VIF1 and VU1 on ARM NEON](CONTRIBUTING.md#vif1-and-vu1-on-arm-neon)** — Vectorize one unpack or math kernel and compare lane results and flags against the scalar implementation.
+
+[Open an issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new) with the area you want to tackle, a small synthetic test or a measurement plan. You can start with the [offline checks](#quick-start) without a Vita or game files.
+
+## Rendering path
+
+The [v2 patch](patches/native-gxm-v2.patch) pairs 3D geometry with the matching UI and fallback layer. The [GXM renderer](src/ufe_gpu.c) composites both layers and scales the result for the 960 × 544 display using three sets of buffers. A fully changed CPU layer can still cost a 560 KiB upload. HUD occlusion, background gaps, alpha, perspective, fog and lighting remain open problems.
 
 ## Quick start
 
@@ -41,21 +52,19 @@ python -B tools/intro_timing.py
 python -B tools/analyze.py
 ```
 
-Both test suites should print `OK`. The timing report should show 60 entrance updates in 27.677652 seconds. The historical comparison should show a median of 0.962 FPS for build 698.
+Both test suites should print `OK`. The historical 02.20 timing report should show 60 entrance updates in 27.677652 seconds. The historical comparison should show a median of 0.962 FPS for build 698.
 
 [Build and patch guide](BUILD.md) · [02.20 source kit](https://github.com/Senny0v0/ufe3-vita-lab/releases/tag/r720-preview.1) · [Source credits](NOTICE.md) · [License](LICENSE)
 
-For a local build, supply your own Japanese disc data and the dependencies in the build guide. The tagged 02.20 archive uses the earlier flat layout. Follow its bundled instructions when working from that archive.
+For a local 02.25 build, supply your own Japanese disc data and the dependencies in the build guide. The tagged 02.20 archive uses the earlier flat layout. Follow its bundled instructions when working from that archive.
 
-## Help wanted
+## On PS Vita hardware
 
-| Area | A useful first contribution |
-| --- | --- |
-| PS Vita pre-fight exit | Compare the last successful draw, pad reads and `intro-null-call` decision across hardware runs. Separate a guarded stop from the 60-second stall detector. |
-| GXM readback and synchronization | Time `sceGxmFinish` and the color copy separately on a synthetic scene. Check pixel equality and buffer lifetime with delayed completion. |
-| ARM / NEON VU1 math | Compare a candidate kernel with the scalar reference using signed zeros, subnormals, overflow and partial lane masks. Report bit and flag mismatches. |
+| Title screen | Character select | Textured 3D entrance |
+| :---: | :---: | :---: |
+| [![Title screen on a PS Vita](docs/images/vita-title.jpg)](docs/images/vita-title.jpg) | [![Character selection on a PS Vita](docs/images/vita-select.jpg)](docs/images/vita-select.jpg) | [![Textured opponent entering the scene on a PS Vita](docs/images/vita-entrance.jpg)](docs/images/vita-entrance.jpg) |
 
-See [how to contribute](CONTRIBUTING.md) or [open an issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new). Include the build, platform, scene and a reproducible observation. Share only synthetic inputs and aggregate measurements.
+All three photos show a physical PS Vita. Select a photo to see the full image.
 
 ## Credits
 
@@ -65,6 +74,4 @@ This independent project has no official affiliation with Sony, the game’s rig
 
 ---
 
-The verification standard below applies to public builds. Local experiments such as 02.23 are tracked separately.
-
-> Tooling note: Developed with AI-assisted tooling (OpenAI Codex); all builds are verified on Vita3K and PS Vita hardware.
+> Tooling note: Developed with AI-assisted tooling (OpenAI Codex). The 02.25 profile build was tested on Vita3K and PS Vita hardware.

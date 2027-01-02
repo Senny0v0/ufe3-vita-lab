@@ -36,7 +36,7 @@ def compile_args(entry, source, obj):
 
 
 def guard_definitions(boot: Path):
-    """Derive the seven comparison constants locally from the verified boot file."""
+    """Derive the ten comparison constants locally from the verified boot file."""
     data = boot.read_bytes()
     require(len(data) == 2979640 and hashlib.sha256(data).hexdigest() == BOOT,
             "Expected the original SLPS_254.41 boot file")
@@ -46,19 +46,24 @@ def guard_definitions(boot: Path):
     require(hashlib.sha256(reference).hexdigest() ==
             "4314276dd49fa4ed1d24e6e9a3fe996e1550432558f4c5343dfa7bf56df632ca",
             "Unexpected local entrance reference")
+    # The parent check uses three more words from the same verified input.
+    parent = 0x1000 + (0x20EFD0 - 0x200000)
+    reference += data[parent:parent+12]
     return [f"-DUFE_GUARD_WORD_{i}=0x{value:08x}u"
-            for i, value in enumerate(struct.unpack("<7I", reference))]
+            for i, value in enumerate(struct.unpack("<10I", reference))]
 
 
-def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, boot: Path):
+def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, boot: Path, flags=()):
     manifest = json.loads(NATIVE_MANIFEST.read_text(encoding="utf8"))
-    require(fingerprint(overlay) == (21, manifest["device"]), "Unverified overlay")
+    require(fingerprint(overlay) == (22, manifest["v2"]), "Unverified overlay")
     guards = guard_definitions(boot)
     sources = {Path(p) for p in manifest["battle-710.patch"]["files"] if p.endswith(".cpp")}
+    heap = Path("ps2xRuntime/src/lib/ps2_vita_runtime.cpp")
+    sources.add(heap)
     entries = [item for item in database(build) if Path(item["file"]).is_relative_to(baseline)
                and Path(item["file"]).relative_to(baseline) in sources]
-    require(len(entries) == len(sources) == len({Path(e["output"]).name for e in entries}) == 12,
-            "Expected exactly 12 native translation units")
+    require(len(entries) == len(sources) == len({Path(e["output"]).name for e in entries}) == 13,
+            "Expected exactly 13 native translation units")
     output.mkdir(exist_ok=True, parents=True)
     for entry in entries:
         original = Path(entry["file"])
@@ -69,11 +74,14 @@ def compile_profile(build: Path, baseline: Path, overlay: Path, output: Path, bo
             args.extend(guards)
         args[1:1] = ["-I" + str(overlay / name) for name in
                      ("ps2xRuntime/src", "ps2xRuntime/include", "ps2xIOP/include", "ps2xIOP/src")]
-        args += ["-iquote", str(original.parent)]
+        args += ["-iquote", str(original.parent), "-I" + str(SRC), *flags]
         print("Compile native", src.name, flush=True)
         sp.run(args, cwd=build, check=True)
         check_elf(obj, machine=40, elf_class=1, kinds=(1,))
-    replacements = {}
+    # The heap symbol belongs to the directly linked runner, not either archive.
+    heap_entry, = [e for e in entries if Path(e["file"]) == baseline / heap]
+    entries.remove(heap_entry)
+    replacements = {heap_entry["output"]: str(output / Path(heap_entry["output"]).name)}
     for name, lib in (("ps2xRuntime", "libps2_runtime.a"), ("ps2xIOP", "libps2_iop.a")):
         rel = name + "/" + lib
         archive = output / lib
@@ -121,10 +129,14 @@ def make_room(dest: Path):
     return "-Wl,-T," + str(path)
 
 
-def verify_symbols(elf: Path):
-    names = {"ufe_gpu_draw","ufe_gpu_probe","ufeSceneTick","sceGxmDraw","__wrap_InitWindow", "__wrap_EndDrawing", "pthread_attr_setstacksize",
+def verify_symbols(elf: Path, reference=False):
+    names = {"ufe_gpu_draw","ufe_gpu_probe" if reference else "ufe_gpu_present","ufeSceneTick","sceGxmDraw","__wrap_InitWindow", "__wrap_EndDrawing", "pthread_attr_setstacksize",
              "pthread_create", "pthread_join", "readManualKeys", "sampleManualKeys",
              "savedManualKeys", "ps2FindVu1AotProgram(unsigned long long)"}
+    names.update(f"scePower{op}{domain}ClockFrequency"
+                 for op in ("Set", "Get") for domain in ("Arm", "Bus", "Gpu", "GpuXbar"))
+    if not reference:
+        names.update(("sceGxmDisplayQueueAddEntry", "sceGxmNotificationWait", "ufeSceneShow"))
     forbidden = ("__wrap_time", "__wrap__ZN11EeScheduler13checkpointDueEj", "initBudget()",
                  "ps2_log::log_entry(", "ps2_log::log_exit(")
     with sp.Popen(["arm-vita-eabi-nm", "-C", "--defined-only", elf], text=True, stdout=sp.PIPE) as proc:
@@ -137,24 +149,25 @@ def verify_symbols(elf: Path):
     require(not names, f"Missing target symbols: {sorted(names)}")
 
 
-def link(build: Path, replacements: dict, vu_obj: Path, dest: Path):
+def link(build: Path, replacements: dict, vu_obj: Path, dest: Path, defines=()):
     dest.mkdir(parents=True, exist_ok=True)
     check_elf(vu_obj, machine=40, elf_class=1, kinds=(1,))
     src = SRC / "display.cpp"
     display = dest / "display.o"
-    sp.run([GXX, "-std=gnu++20", "-O3", *ARCH, "-DPLATFORM_VITA", "-Wno-attributes",
+    sp.run([GXX, *defines, "-std=gnu++20", "-O3", *ARCH, "-DPLATFORM_VITA", "-Wno-attributes",
             "-DPS2_DIRECT_PROFILE", "-DPS2_MANUAL_KEYS", "-DPS2_PAD_PACKET", "-c", src, "-o", display],
            cwd=dest, check=True)
     names = re.findall(r"\b__wrap_([A-Za-z0-9_]+)\(", src.read_text(encoding="utf8"))
     require(len(set(names)) == len(names) and "InitWindow" in names and "EndDrawing" in names,
             "Unexpected presenter wrappers")
     flags, args = link_command(build)
-    require(len(replacements) == 2 and all(args.count(old) == 1 for old in replacements),
-            "The two replacement libraries must each be linked once")
+    require(len(replacements) == 3 and all(args.count(old) == 1 for old in replacements),
+            "The heap object and two replacement libraries must each be linked once")
     args = [replacements.get(arg, arg) for arg in args]
     import build_gpu
     gpu=dest/"libufe_gpu.a"
-    build_gpu.build(gpu,False)
+    reference = "-DUFE_REFERENCE" in defines
+    build_gpu.build(gpu, False, reference=reference)
     rsp = dest / "direct.rsp"
     rsp.write_text(shlex.join([str(display), str(vu_obj), *args, str(gpu), "-lSceGxm_stub", "-lSceSysmem_stub", "-lSceIofilemgr_stub", *STUBS]), encoding="utf8")
     elf = dest / "runner.elf"
@@ -166,6 +179,6 @@ def link(build: Path, replacements: dict, vu_obj: Path, dest: Path):
             break
     else:
         raise ValueError("Insufficient load segment space for VitaSDK import metadata")
-    verify_symbols(elf)
+    verify_symbols(elf, reference)
     print("Linked private ARM ELF", digest(elf), flush=True)
     return elf

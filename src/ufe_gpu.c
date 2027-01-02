@@ -1,7 +1,9 @@
-/* Single-owner off-screen GXM renderer. No SDL runtime or display queue use.
- * build_gpu.py supplies unmodified open-source GXM programs from the local
- * libvita2d archive (MIT) or the SDL2 comparison path (zlib). */
+/* Single-owner native GXM renderer. Fences protect frame arenas, while
+ * the display queue protects scanout. Reference mode is for timing only.
+ * build_gpu.py extracts the MIT-licensed libvita2d programs locally. */
+#include <psp2/display.h>
 #include "ufe_gpu.h"
+#include "ufe_bands.h"
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <stddef.h>
@@ -11,7 +13,13 @@
 
 enum {
     MAP_PLAIN, MAP_VERTEX_USSE, MAP_FRAGMENT_USSE,
-    MAX_BLOCKS = 12, CLEAR_VERTICES = 6, INDEX_COUNT = 63999
+    MAX_BLOCKS = 32, CLEAR_VERTICES = 24,
+#ifdef UFE_REFERENCE
+    SLOTS = 1,
+#else
+    SLOTS = 3,
+#endif
+    SCREEN_W = 960, SCREEN_H = 544, UI_W = 640, UI_H = 512, INDEX_COUNT = 63999
 };
 #define ALIGN_UP(n,a) (((n) + (a) - 1u) & ~((a) - 1u))
 #define TRY(f) do { int result_ = (f); if (result_ < 0) return result_; } while (0)
@@ -36,6 +44,19 @@ typedef struct Image {
     unsigned mode;
     SceGxmTexture texture;
 } Image;
+typedef struct Slot {
+    SceGxmColorSurface color, screen;
+    SceGxmDepthStencilSurface depth;
+    SceGxmTexture layer, ui;
+    SceGxmSyncObject *sync;
+    SceGxmNotification fence;
+    uint32_t *pixels, *display, *upload;
+    UfeGpuVertex *vertices;
+    uint16_t *indices;
+    unsigned char *texels;
+    int pending, ui_height;
+    uint32_t damage;
+} Slot;
 typedef struct Gpu {
     int initialized, in_scene, error, width, height, stride;
     unsigned nblocks;
@@ -44,8 +65,11 @@ typedef struct Gpu {
     SceGxmContext *ctx;
     SceGxmRenderTarget *target;
     SceGxmShaderPatcher *patcher;
-    SceGxmColorSurface color;
-    SceGxmDepthStencilSurface depth;
+    SceGxmRenderTarget *display_target;
+    Slot slots[SLOTS], *frame;
+    unsigned next, front;
+    int has_layer, displayed;
+    unsigned staged_rows, uploaded;
     Pipeline pipes[2];
     float matrix[16];
     uint32_t *pixels;
@@ -59,7 +83,13 @@ typedef struct Gpu {
 } Gpu;
 static Gpu g;
 
-static void display_unused(const void *data) { (void)data; }
+static void display_swap(const void *data) {
+    uint32_t *const *base = data;
+    SceDisplayFrameBuf fb = {sizeof(fb), *base, SCREEN_W,
+                             SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, SCREEN_W, SCREEN_H};
+    sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplayWaitVblankStart();
+}
 static void *host_alloc(void *data, SceSize size) { (void)data; return malloc(size); }
 static void host_free(void *data, void *p) { (void)data; free(p); }
 
@@ -89,9 +119,9 @@ static int mapped(void **out, unsigned bytes, int cdram, unsigned kind, unsigned
 
 static int make_context(void) {
     SceGxmInitializeParams init = {0};
-    init.displayQueueMaxPendingCount = 1;
-    init.displayQueueCallback = display_unused;
-    init.displayQueueCallbackDataSize = sizeof(uint32_t);
+    init.displayQueueMaxPendingCount = 2;
+    init.displayQueueCallback = display_swap;
+    init.displayQueueCallbackDataSize = sizeof(uint32_t *);
     init.parameterBufferSize = 4u * 1024u * 1024u;
     TRY(sceGxmInitialize(&init));
     g.initialized = 1;
@@ -119,6 +149,24 @@ static int make_context(void) {
     return sceGxmShaderPatcherCreate(&p, &g.patcher);
 }
 
+static void projection(int w, int h) {
+    g.matrix[0] = 2.0f / w;
+    g.matrix[5] = -2.0f / h;
+    g.matrix[10] = 1.0f;
+    g.matrix[12] = -1.0f;
+    g.matrix[13] = g.matrix[15] = 1.0f;
+}
+
+#ifndef UFE_REFERENCE
+static int sample_surface(SceGxmTexture *t, void *base, int w, int h) {
+    TRY(sceGxmTextureInitLinear(t, base, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,w,h,1));
+    TRY(sceGxmTextureSetMinFilter(t, SCE_GXM_TEXTURE_FILTER_LINEAR));
+    TRY(sceGxmTextureSetMagFilter(t, SCE_GXM_TEXTURE_FILTER_LINEAR));
+    TRY(sceGxmTextureSetUAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP));
+    return sceGxmTextureSetVAddrMode(t, SCE_GXM_TEXTURE_ADDR_CLAMP);
+}
+#endif
+
 static int make_surfaces(void) {
     SceGxmRenderTargetParams rt = {0};
     rt.width = g.width;
@@ -127,31 +175,66 @@ static int make_surfaces(void) {
     rt.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     rt.driverMemBlock = -1;
     TRY(sceGxmCreateRenderTarget(&rt, &g.target));
-    void *mem;
-    TRY(mapped(&mem, g.stride * g.height * 4u, 1, MAP_PLAIN, NULL));
-    g.pixels = mem;
-    memset(g.pixels, 0, g.stride * g.height * 4u);
-    TRY(sceGxmColorSurfaceInit(&g.color, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
-        SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-        SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, g.width, g.height, g.stride, mem));
-    unsigned stride = ALIGN_UP(g.width, SCE_GXM_TILE_SIZEX);
-    TRY(mapped(&mem, stride * ALIGN_UP(g.height, SCE_GXM_TILE_SIZEY) * 4u, 1, MAP_PLAIN, NULL));
-    TRY(sceGxmDepthStencilSurfaceInit(&g.depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
-        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, mem, NULL));
-    sceGxmDepthStencilSurfaceSetBackgroundDepth(&g.depth, 0.0f);
-    TRY(mapped(&mem, (UFE_GPU_MAX_FRAME_VERTICES + CLEAR_VERTICES) * sizeof(UfeGpuVertex),
-               1, MAP_PLAIN, NULL));
-    g.vertices = mem;
-    TRY(mapped(&mem, INDEX_COUNT * sizeof(uint16_t), 0, MAP_PLAIN, NULL));
-    g.indices = mem;
-    for (unsigned i = 0; i < INDEX_COUNT; i++) g.indices[i] = (uint16_t)i;
-    TRY(mapped(&mem, UFE_GPU_TEXTURE_BYTES, 1, MAP_PLAIN, NULL));
-    g.texels = mem;
-    g.matrix[0] = 2.0f / g.width;
-    g.matrix[5] = -2.0f / g.height;
-    g.matrix[10] = 1.0f;
-    g.matrix[12] = -1.0f;
-    g.matrix[13] = g.matrix[15] = 1.0f;
+#ifndef UFE_REFERENCE
+    rt.width = SCREEN_W;
+    rt.height = SCREEN_H;
+    TRY(sceGxmCreateRenderTarget(&rt, &g.display_target));
+    volatile unsigned *notifications = sceGxmGetNotificationRegion();
+    if (!notifications) return UFE_GPU_ERR_STATE;
+    g.front = SLOTS - 1;
+#endif
+    for (unsigned i=0; i<SLOTS; ++i) {
+        Slot *s = &g.slots[i];
+        void *mem;
+        TRY(mapped(&mem, g.stride * g.height * 4u, 1, MAP_PLAIN, NULL));
+        s->pixels = mem;
+        TRY(sceGxmColorSurfaceInit(&s->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+            SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, g.width, g.height, g.stride, mem));
+        unsigned stride = ALIGN_UP(g.width, SCE_GXM_TILE_SIZEX);
+        TRY(mapped(&mem, stride * ALIGN_UP(g.height, SCE_GXM_TILE_SIZEY) * 4u, 1, MAP_PLAIN, NULL));
+        TRY(sceGxmDepthStencilSurfaceInit(&s->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+            SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, stride, mem, NULL));
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&s->depth, 0.0f);
+        TRY(mapped(&mem, (UFE_GPU_MAX_FRAME_VERTICES + CLEAR_VERTICES) * sizeof(UfeGpuVertex),
+                   1, MAP_PLAIN, NULL));
+        s->vertices = mem;
+        TRY(mapped(&mem, INDEX_COUNT * sizeof(uint16_t), 0, MAP_PLAIN, NULL));
+        s->indices = mem;
+        for (unsigned j=0; j<INDEX_COUNT; ++j) s->indices[j] = (uint16_t)j;
+        TRY(mapped(&mem, UFE_GPU_TEXTURE_BYTES, 1, MAP_PLAIN, NULL));
+        s->texels = mem;
+#ifndef UFE_REFERENCE
+        s->fence.address = notifications+i;
+        s->fence.value = *s->fence.address;
+        TRY(sceGxmSyncObjectCreate(&s->sync));
+        TRY(sample_surface(&s->layer, s->pixels, g.width, g.height));
+        TRY(mapped(&mem, UI_W*UI_H*4u, 1, MAP_PLAIN, NULL));
+        s->upload = mem;
+        TRY(mapped(&mem, SCREEN_W*SCREEN_H*4u, 1, MAP_PLAIN, NULL));
+        s->display = mem;
+        TRY(sceGxmColorSurfaceInit(&s->screen, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+            SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, SCREEN_W, SCREEN_H, SCREEN_W, mem));
+#endif
+    }
+    return 0;
+}
+
+static int start_frame(void) {
+    Slot *s = &g.slots[g.next];
+#ifndef UFE_REFERENCE
+    // All input storage remains immutable until the final fragment pass retires.
+    if (s->pending && *s->fence.address != s->fence.value)
+        TRY(sceGxmNotificationWait(&s->fence));
+    s->pending = 0;
+#endif
+    g.frame = s;
+    g.pixels = s->pixels;
+    g.vertices = s->vertices;
+    g.indices = s->indices;
+    g.texels = s->texels;
+    g.vertex_used = g.texel_used = g.image_count = 0;
     return 0;
 }
 
@@ -207,6 +290,7 @@ int ufe_gpu_init(int width, int height) {
     g.stride = ALIGN_UP(width, 32u);
     int rc = make_context();
     if (!rc) rc = make_surfaces();
+    if (!rc) rc = start_frame();
     if (!rc) rc = make_pipeline(0, gxm_shader_color_v, gxm_shader_color_f);
     if (!rc) rc = make_pipeline(1, gxm_shader_texture_v, gxm_shader_texture_f);
     if (rc) ufe_gpu_shutdown();
@@ -215,7 +299,13 @@ int ufe_gpu_init(int width, int height) {
 
 void ufe_gpu_shutdown(void) {
     if (g.in_scene) sceGxmEndScene(g.ctx, NULL, NULL);
-    if (g.ctx) sceGxmFinish(g.ctx);
+    if (g.ctx) sceGxmFinish(g.ctx); // teardown only
+#ifndef UFE_REFERENCE
+    if (g.displayed) sceGxmDisplayQueueFinish();
+    for (unsigned i=0; i<SLOTS; ++i)
+        if (g.slots[i].sync) sceGxmSyncObjectDestroy(g.slots[i].sync);
+    if (g.display_target) sceGxmDestroyRenderTarget(g.display_target);
+#endif
     for (unsigned i = 0; i < 2; i++) {
         Pipeline *p = &g.pipes[i];
         for (unsigned j = 0; j < 2; j++) {
@@ -234,7 +324,9 @@ void ufe_gpu_shutdown(void) {
         if (b->mapping == MAP_VERTEX_USSE) sceGxmUnmapVertexUsseMemory(b->base);
         else if (b->mapping == MAP_FRAGMENT_USSE) sceGxmUnmapFragmentUsseMemory(b->base);
         else sceGxmUnmapMemory(b->base);
-        sceKernelFreeMemBlock(b->id);
+        // The final scanout remains owned by the display until process exit.
+        if (!g.displayed || b->base != g.slots[g.front].display)
+            sceKernelFreeMemBlock(b->id);
     }
     if (g.initialized) sceGxmTerminate();
     memset(&g, 0, sizeof(g));
@@ -314,13 +406,16 @@ static int bind_tint(const Pipeline *pipe, const UfeGpuVertex *vertices, unsigne
 #endif
 
 static int submit(const UfeGpuVertex *vertices, unsigned count,
-                  const uint32_t *texture, int tw, int th, unsigned flags) {
+                  const uint32_t *texture, int tw, int th, unsigned flags,
+                  const SceGxmTexture *surface) {
     if (!count) return 0;
+#ifdef UFE_REFERENCE
     if (!vertices || count % 3 || (flags & ~63u)) return UFE_GPU_ERR_ARGUMENT;
+#endif
     if (count > UFE_GPU_MAX_DRAW_VERTICES ||
         count > UFE_GPU_MAX_FRAME_VERTICES + CLEAR_VERTICES - g.vertex_used)
         return UFE_GPU_ERR_VERTEX_LIMIT;
-    int textured = texture != NULL;
+    int textured = texture != NULL || surface != NULL;
     int blend = !!(flags & (UFE_GPU_BLEND | UFE_GPU_ALPHA_APPROX));
     int depth = flags & (UFE_GPU_DEPTH_TEST | UFE_GPU_DEPTH_WRITE);
     Pipeline *p = &g.pipes[textured];
@@ -344,7 +439,10 @@ static int submit(const UfeGpuVertex *vertices, unsigned count,
             ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
         g.last_depth = depth;
     }
-    if (textured) TRY(bind_image(texture, tw, th, flags));
+    if (surface) {
+        TRY(sceGxmSetFragmentTexture(g.ctx, 0, surface));
+        g.last_texture = NULL;
+    } else if (textured) TRY(bind_image(texture, tw, th, flags));
 #if UFE_TINT_UNIFORM
     if (textured) TRY(bind_tint(p, vertices, count));
 #endif
@@ -366,7 +464,7 @@ static int submit(const UfeGpuVertex *vertices, unsigned count,
 int ufe_gpu_draw(const UfeGpuVertex *vertices, unsigned count, const uint32_t *texture,
                  int tw, int th, unsigned flags) {
     if (!g.in_scene) return UFE_GPU_ERR_STATE;
-    if (!g.error) g.error = submit(vertices, count, texture, tw, th, flags);
+    if (!g.error) g.error = submit(vertices, count, texture, tw, th, flags, NULL);
     return g.error;
 }
 
@@ -381,7 +479,9 @@ static int quad(float left, float top, float right, float bottom, float z, uint3
 
 int ufe_gpu_begin(uint32_t clear_rgba) {
     if (!g.initialized || g.in_scene) return UFE_GPU_ERR_STATE;
-    TRY(sceGxmBeginScene(g.ctx, 0, g.target, NULL, NULL, NULL, &g.color, &g.depth));
+    TRY(start_frame());
+    projection(g.width, g.height);
+    TRY(sceGxmBeginScene(g.ctx, 0, g.target, NULL, NULL, NULL, &g.frame->color, &g.frame->depth));
     g.in_scene = 1;
     g.error = 0;
     g.vertex_used = g.texel_used = g.image_count = 0;
@@ -391,10 +491,87 @@ int ufe_gpu_begin(uint32_t clear_rgba) {
     sceGxmSetViewport(g.ctx, g.width * 0.5f, g.width * 0.5f, g.height * 0.5f,
                       g.height * -0.5f, 0.0f, 1.0f);
     int rc = quad(0, 0, g.width, g.height, 0, clear_rgba, NULL, UFE_GPU_DEPTH_WRITE);
-    if (rc < 0) ufe_gpu_end(NULL, 0);
+    if (rc < 0) {
+        sceGxmEndScene(g.ctx, NULL, NULL);
+        g.in_scene = 0;
+    }
     return rc;
 }
 
+#ifndef UFE_REFERENCE
+int ufe_gpu_end(void) {
+    int rc = sceGxmEndScene(g.ctx, NULL, NULL);
+    g.in_scene = 0;
+    g.has_layer = !rc && !g.error;
+    return rc ? rc : g.error;
+}
+
+static int blit(const SceGxmTexture *source, int w, int dw, int dh, unsigned blend) {
+    const float x = (SCREEN_W-dw)*0.5f, y = (SCREEN_H-dh)*0.5f;
+    const float u = w / (float)UI_W;
+    const uint32_t white = 0xffffffffu;
+    const UfeGpuVertex v[6] = {
+        {x,y,0,white,0,0}, {x+dw,y,0,white,u,0}, {x,y+dh,0,white,0,1},
+        {x,y+dh,0,white,0,1}, {x+dw,y,0,white,u,0}, {x+dw,y+dh,0,white,u,1}
+    };
+    return submit(v,6,NULL,0,0,blend,source);
+}
+
+void ufe_gpu_stage_cpu(void *shadow, const void *src, unsigned rows) {
+    uint32_t damage = ufe_stage_bands(shadow,src,rows);
+    if (rows != g.staged_rows) damage = UINT32_MAX;
+    for (unsigned i=0; i<SLOTS; ++i) g.slots[i].damage |= damage;
+    g.staged_rows = rows;
+}
+
+unsigned ufe_gpu_upload_bytes(void) { return g.uploaded; }
+
+int ufe_gpu_present(const uint32_t *cpu, int w, int h, int dw, int dh) {
+    if (!cpu || w<=0 || w>UI_W || h<=0 || h>UI_H || dw<=0 || dh<=0 ||
+        dw>SCREEN_W || dh>SCREEN_H) return UFE_GPU_ERR_ARGUMENT;
+    if (!g.has_layer) TRY(start_frame());
+    Slot *s = g.frame;
+    // Only the active rows of the CPU fallback are uploaded. The scene's
+    // color surface is sampled directly in the same GXM fragment stream.
+    if ((unsigned)h != g.staged_rows || w != UI_W) {
+        // Blank frames and nonstandard display widths bypass the packed latch.
+        g.staged_rows = 0;
+        for (unsigned i=0; i<SLOTS; ++i) g.slots[i].damage = UINT32_MAX;
+    }
+    if (s->ui_height != h) {
+        TRY(sample_surface(&s->ui,s->upload,UI_W,h));
+        s->ui_height = h;
+        s->damage = UINT32_MAX;
+    }
+    g.uploaded = ufe_upload_bands(s->upload,cpu,h,s->damage);
+    s->damage = 0;
+    projection(SCREEN_W,SCREEN_H);
+    TRY(sceGxmBeginScene(g.ctx,0,g.display_target,NULL,NULL,s->sync,&s->screen,NULL));
+    g.in_scene = 1;
+    g.last_pipe = g.last_blend = g.last_depth = -1;
+    g.last_texture = NULL;
+    g.error = 0;
+    sceGxmSetCullMode(g.ctx,SCE_GXM_CULL_NONE);
+    sceGxmSetViewport(g.ctx,SCREEN_W*0.5f,SCREEN_W*0.5f,SCREEN_H*0.5f,-SCREEN_H*0.5f,0,1);
+    int rc = 0;
+    if (dw!=SCREEN_W || dh!=SCREEN_H)
+        rc = quad(0,0,SCREEN_W,SCREEN_H,0,0xff000000u,NULL,0);
+    if (!rc) rc = blit(&s->ui,w,dw,dh,0);
+    if (!rc && g.has_layer) rc = blit(&s->layer,UI_W,dw,dh,UFE_GPU_BLEND);
+    ++s->fence.value;
+    int end = sceGxmEndScene(g.ctx,NULL,&s->fence);
+    g.in_scene = g.has_layer = 0;
+    if (end < 0) return end;
+    s->pending = 1;
+    if (rc) return rc;
+    TRY(sceGxmPadHeartbeat(&s->screen,s->sync));
+    TRY(sceGxmDisplayQueueAddEntry(g.slots[g.front].sync,s->sync,&s->display));
+    g.displayed = 1;
+    g.front = g.next;
+    g.next = (g.next+1)%SLOTS;
+    return 0;
+}
+#else
 int ufe_gpu_end(uint32_t *pixels, int stride_pixels) {
     if (!g.in_scene) return UFE_GPU_ERR_STATE;
     int rc = sceGxmEndScene(g.ctx, NULL, NULL);
@@ -459,3 +636,4 @@ int ufe_gpu_probe(uint32_t samples[4]) {
     if (!close_color(samples[2], blue)) return UFE_GPU_ERR_TEXTURE;
     return 0;
 }
+#endif

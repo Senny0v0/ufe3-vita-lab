@@ -27,6 +27,7 @@
 !/patches/battle-710.patch
 !/patches/handoff-720.patch
 !/patches/native-gxm.patch
+!/patches/native-gxm-v2.patch
 !/patches/vita-runtime.patch
 
 !/src/
@@ -35,9 +36,17 @@
 !/src/test_worker720.cpp
 !/src/ufe_gpu.c
 !/src/ufe_gpu.h
+!/src/ufe_stages.h
+!/src/ufe_bands.h
+!/src/test_stages.cpp
+!/src/ufe_stream.h
+!/src/test_stream.cpp
+!/src/test_intro.cpp
 
 !/tools/
 !/tools/analyze.py
+!/tools/stage_report.py
+!/tools/check_fight.py
 !/tools/build_gpu.py
 !/tools/build_gxm.py
 !/tools/clean_guest.py

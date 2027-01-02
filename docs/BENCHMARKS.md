@@ -2,7 +2,116 @@
 
 [Project overview](../README.md) · [简体中文](../README_zh.md) · [Hardware progress](../PROGRESS.md)
 
-Use **FPS** for distinct displayed updates per wall-clock second and **steps/s** for guest progress. A step may submit no new image, and two changes can share a display slot. Count them separately. No complete fight has been measured on a physical PS Vita.
+Use **steps/s** for guest progress and **FPS** for distinct displayed images per wall-clock second. A queued frame may repeat an image or never reach scanout.
+
+## PS Vita hardware 02.25
+
+**One physical PS Vita completed the full scripted 128-step 3D fight segment in 129.484976 seconds (0.989 steps/s).** This was the native GXM v2 profile build with `UFE_PROFILE_STAGES` enabled. The [checker](../tools/check_fight.py) found all 129 consecutive submission boundaries from tick 1668 through 1796 in scene 7. The queue count rose by one at each step. The measured interval starts at the first boundary and ends at the last. It excludes the entrance and later manual control.
+
+- Submission gaps had a median of **973.9 ms**, a nearest-rank P95 of **1,251.0 ms** and a maximum of **1,461.8 ms**. This run did not measure distinct displayed FPS.
+- The GXM health check passed. Input handed over at tick 1805. The scheduled stop occurred at 1865, the scheduler returned and the worker joined. The run recorded no display faults or synchronization signal errors.
+- **All 200 app samples** reported **444 / 222 / 166 MHz** for CPU / GPU / XBAR. The startup log failed to open on this device. The independent sampler has no bus column, so the bus frequency and the four setter return codes remain unverified. These readings cannot establish a physical 500 MHz CPU lock.
+
+### Six stages on hardware
+
+The window containing tick 1740 spans ticks **1722–1781**, entirely inside combat. It contains 60 samples and zero skipped ticks. Each row gives the median and nearest-rank P95 for that window, in milliseconds.
+
+| Stage | Median | P95 | Timed work |
+| --- | ---: | ---: | --- |
+| GS geometry and graphics preparation | 588.8 | 839.5 | GIF handling, geometry, texture preparation, raster work and frame latch |
+| EE game logic | 326.0 | 357.0 | Recompiled code, scheduler and IOP work outside nested stages |
+| VIF1 / VU1 math | 267.6 | 280.6 | Unpack, AOT execution and fallback |
+| GXM submission | 38.1 | 39.8 | Mailbox, slot waits and command encoding on the CPU |
+| Display scaling and presentation | 8.9 | 11.7 | Layer staging, composition and display queue submission |
+| CPU VRAM color merge | 0 | 0 | Native v2 omits this operation |
+
+The zero-readback path keeps 3D color on the GPU. A fully changed CPU fallback layer can still require a 560 KiB **upload**. [Timers](../src/ufe_stages.h) exclude nested work on a thread, but different threads overlap. Do not sum the medians or infer GPU occupancy from submission time.
+
+Over 53 load samples aligned by input progress to 1668–1796, system CPU core 2 peaked at **98.85%** busy for one sampling interval. The EE worker accounted for **81.53%** of the combined counter increments of the EE, raster, submission and display threads. These are different measures. The worker also performs work attributed to other stages. Profile the [GS, EE and VU1 hotspots](../CONTRIBUTING.md#choose-a-starting-point) individually.
+
+### Check a new capture
+
+Keep all three inputs from the same profile launch in a private directory. Use the new run's marker directory or a text list of its filenames. See [hardware capture](../BUILD.md#compare-on-hardware).
+
+```sh
+python3 -B tools/check_fight.py "$work/markers.txt" "$work/frames.tsv"
+python3 -B tools/stage_report.py --tick 1740 "$work/stages-v2.tsv"
+```
+
+Verify the printed window and skipped count before comparing runs. Report repeated launches and failed runs. The preceding 02.24 device trace stopped advancing at input step 1666, before the measured interval. It provides no valid fight speed baseline. Both the code and clock readings changed.
+
+真机 02.25 计时版跑完了全部 128 个脚本对战步，耗时 129.48 秒。上表是对战中段连续 60 次采样的统计。推进速度与实际显示帧率应分开测量。
+
+## Earlier exit investigation
+
+On a physical Vita, 02.24 accepted one verified empty callback at tick 1571, then submitted through tick 1582. The worker joined without a scheduler-return marker. GXM reported healthy, with zero fight ticks. This log does not include the exception type.
+
+A capped 02.24 Vita3K run stopped at 1575 with the same missing marker. With allocation tracing in a diagnostic build, a 96 MiB heap failed to satisfy a 1,310,720-byte request in `GSCpuBackend::CopyFrameToHostRgba` at 1575. The allocator reported 1,747,824 free bytes in aggregate and a 9,608-byte top chunk. Two more 96 MiB runs caught `std::bad_alloc` during the fight. The emulator allocation failure does not establish the cause of the earlier Vita exit.
+
+02.25 reuses presentation buffers, allocates active rows at a fixed pitch and links a 128 MiB heap. The 640 × 224 CPU surface uses 560 KiB. It supplies UI and fallback pixels to GXM. GPU color stays on the GPU. The build retains the three-slot display queue and removes repeated projection work on consecutive strip triangles, duplicate EE dispatch lookups and redundant VU replay copies. The VIF1 decoder now bulk-unpacks common contiguous formats.
+
+One intermediate build finished the fight once, then stalled at input step 1666 on a later null call. The new check requires the same call site, translated empty slot, matching parent, same-poll predecessor and valid list link. A fast build reached the same object at consecutive input polls 1648 and 1649. Its original single-use guard accepted the first and stopped on the second. The revised guard permits that object once per advancing input poll with a fresh validated predecessor. A duplicate in one poll or a different object terminates the test. The route and its stop conditions are unchanged.
+
+### Capped Vita3K runs · earlier 02.25 profiles
+
+The corrected profile reproduced the early empty callback at tick 1579. The same object returned on 15 distinct input polls between 1648 and 1674. Each time the verified predecessor and parent matched. No duplicate was accepted within one poll. The route reached input handoff at tick 1817 and returned normally at 1877. The largest sampled live allocation total was **96.22 MiB**, above the previous heap limit. This is a periodic sample, not a peak measurement.
+
+The checker confirmed all 129 consecutive fight submissions. The table shows median / P95 milliseconds for 60 samples at ticks 1693–1752 with no skipped ticks. Stage times on different threads can overlap.
+
+| Run | 128 guest steps | Steps/s | EE | VIF1 and VU1 | GS | GXM | CPU merge | Display |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 30.113297 s | 4.251 | 81.70 / 289.57 | 42.74 / 180.50 | 59.17 / 266.85 | 2.69 / 6.43 | 0.00 / 0.00 | 0.31 / 0.86 |
+
+This is a single capped run. Its 4.251 steps/s exceeds the earlier 3.918 steps/s by 8.5%, within the run-to-run variation below. It drew 3,921,199 triangles across the run compared with 2,819,265 previously. It cannot establish a repeatable gain or displayed FPS on hardware. The GXM column measures time on the submitting thread.
+
+### Earlier 02.25 fast build on Vita3K
+
+The first fast run got past entrance but recorded only 22 of 128 fight ticks. Its input stopped at step 1691. The EE dispatch log reports a missing target and a 60-second watchdog exit. The target falls inside an existing translation. The build has no dispatch case at that offset. This is a separate unresolved entry-point issue. No fallback redirects it to the enclosing function. GXM reported healthy and the offline checker correctly rejected the run. A second run of the same fast binary completed all 128 fight ticks and returned at 1877. Only markers are available for the fast build. One successful run out of two is insufficient to claim stability.
+
+### Earlier trials on 02.25
+
+Before the per-poll fix, a diagnostic build ran three times in sequence with the same 0.75 logical-core cap, Vulkan, 1× resolution, VSync and surface synchronization as the 02.24 comparison below. All three runs passed `tools/check_fight.py`, including 129 consecutive submission records (1668–1796), input handoff, stop at 1877 and scheduler return. None triggered the empty callback. The host test in [BUILD.md](../BUILD.md#test-the-worker-without-a-device) exercises both callback windows with synthetic words.
+
+Each stage shows median / P95 in milliseconds in the 60-sample window covering tick 1740. The windows start at 1684, 1687 and 1733 respectively. All have zero missing ticks. Stage times can overlap.
+
+| Run | 128 guest steps | Steps/s | EE | VIF1 and VU1 | GS | GXM | CPU merge | Display |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 38.241068 s | 3.347 | 71.61 / 316.02 | 34.20 / 196.22 | 40.77 / 379.19 | 2.20 / 19.71 | 0.00 / 0.00 | 0.31 / 0.75 |
+| 2 | 28.804630 s | 4.444 | 77.01 / 296.19 | 33.89 / 182.05 | 57.38 / 259.04 | 2.83 / 26.65 | 0.00 / 0.00 | 0.35 / 1.03 |
+| 3 | 37.377779 s | 3.424 | 64.21 / 249.42 | 31.44 / 177.51 | 174.26 / 396.00 | 2.68 / 6.97 | 0.00 / 0.00 | 0.31 / 0.56 |
+
+The median fight rate was **3.424 steps/s** across three runs. The one completed 02.24 profile measured 3.918 steps/s. Only the second run beat that reference. It also recorded the same total GPU face and draw counts as the reference. Scheduling and scene timing vary, and these measurements do not establish an overall speedup. The largest variability is in GS work. EE, GS and VIF1/VU1 all merit further profiling. Displayed FPS and utilization on a real Vita remain unknown.
+
+Before adding post-join diagnostics, two of four profile trials finished (33.121499 s and 30.857320 s). Two more stalled before the first 3D batch at guest tick 1361, input step 1348. This also happened with stage timing disabled. GXM stayed healthy, the EE counter stopped advancing, and the same debug PC appeared each time. The watchdog fired after 60 seconds. The diagnostic build only adds reporting after a stalled worker joins. Three completions do not establish that this intermittent stall is fixed.
+
+上述模拟器实验与文首的 02.25 真机记录分开统计。修正后的计时版在模拟器上触发同类空回调并正常跑完全部 128 步对战，未出现原先的内存分配异常。仍需排查第 1361 步的间歇性停滞。推进速度与掌机每秒显示的不同画面数需分别测量。
+
+## Native GXM v2 experiment · 02.24
+
+**The table below uses capped Vita3K measurements.** See [build and hardware capture](../BUILD.md#compare-on-hardware). The older measurements below use separate build and pacing configurations.
+
+The two completed runs used the same isolated Vulkan instance, 1× resolution, VSync, surface synchronization enabled, a hard process limit of 0.75 host logical cores and no guest duty limiter. This cap does not simulate Vita clocks. The display counters measure submissions and guest progress. They cannot tell whether every queued image was visibly different.
+
+| Guest interval | Synchronous reference | Native v2 with stage counters |
+|---|---:|---:|
+| Entrance, ticks 1509–1569 | 8.005295 s | 6.633197 s |
+| Fight, ticks 1668–1796 | 40.664075 s | 32.671911 s |
+| Fight progress | 3.148 steps/s | 3.918 steps/s |
+
+Both traces had all 129 fight boundaries. The 24.5% difference in step rate is one completed pair, with different scheduling and no fixed random seed. A previous v2 run stopped at the pre-fight callback check. The final v2 build includes an additional check for the observed RAM mirror. Neither completed run hit the null callback, so these runs cannot confirm that the change fixes it on hardware. The reference was recorded before the additional check.
+
+The following windows cover tick 1740. They have 60 samples each and no skipped ticks. Times are exclusive within a thread. Different threads can overlap. Queueing time excludes asynchronous scanout. The v2 merge stage is absent.
+
+| Stage | Reference median / P95 (µs), 1720–1779 | V2 median / P95 (µs), 1716–1775 |
+|---|---:|---:|
+| EE and scheduler | 73,159 / 242,465 | 73,266 / 282,413 |
+| VIF1 and VU1 | 45,952 / 228,001 | 47,636 / 241,041 |
+| GS and geometry | 136,287 / 304,036 | 63,027 / 296,565 |
+| GXM handoff and submission | 27,482 / 33,500 | 2,602 / 5,247 |
+| CPU color merge | 1,059 / 1,308 | 0 / 0 |
+| Display | 8,052 / 168,748 | 480 / 870 |
+
+For comparison, the original **hardware 02.20 entrance** log has a median 24.866 ms from GXM handoff through readback and 8.241 ms of CPU merge for 60 batches starting at tick 1509. Those two stages account for 1.982 s of measured work across the 27.678 s display interval. Even completely removing both costs would leave substantial work on the CPU.
 
 ## Reproduce the summaries
 

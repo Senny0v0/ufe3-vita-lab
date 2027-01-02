@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* Single owner, single thread, no display takeover. Pixel order in RAM is RGBA.
+/* Single GXM owner. Display swaps execute on the GXM callback thread. Pixel order in RAM is RGBA.
  * Positions are in top-left-origin framebuffer pixels. Larger z (0..1) is nearer.
  * Input triangles are independent. Texture coordinates are normalized. */
 typedef struct UfeGpuVertex {
@@ -48,12 +48,22 @@ int ufe_gpu_begin(uint32_t clear_rgba);
  * that pointer before end. Vertices may be reused immediately after draw. */
 int ufe_gpu_draw(const UfeGpuVertex *vertices, unsigned count,
                  const uint32_t *texture, int tw, int th, unsigned flags);
-/* Synchronous. pixels may be NULL to finish and discard. A failed draw
- * prevents any partial result from being copied to the destination. */
+
+#ifdef UFE_REFERENCE
 int ufe_gpu_end(uint32_t *pixels, int stride_pixels);
-/* Optional after init. Probes actual clear, Z-order, texture and a second
- * scene. Four samples in that order, no filesystem accesses or screen flips. */
 int ufe_gpu_probe(uint32_t samples[4]);
+#else
+/* Finish command encoding only. The next present consumes this scene. */
+int ufe_gpu_end(void);
+/* CPU fallback is tightly packed, RGBA, 640 pixels per row. */
+/* Stage active rows from the VBlank latch before submitting a display job.
+ * Only the display producer and its synchronous worker touch these masks. */
+void ufe_gpu_stage_cpu(void *shadow, const void *src, unsigned rows);
+unsigned ufe_gpu_upload_bytes(void);
+int ufe_gpu_present(const uint32_t *cpu, int width, int height, int dw, int dh);
+int ufeSceneShow(const uint32_t *cpu, int width, int height, int dw, int dh);
+void ufeSceneAcquire(void);
+#endif
 void ufe_gpu_shutdown(void);
 
 #ifdef __cplusplus
