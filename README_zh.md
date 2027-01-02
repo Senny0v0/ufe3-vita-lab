@@ -2,11 +2,22 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-**PS Vita 真机已经跑完 128 步脚本 3D 对战。** 02.25 计时版用时 **129.48 秒**，目前每秒只能推进约一步。目标是在正常游戏速度下每秒显示 30 张不同画面。
+**PS Vita 真机已经跑完 128 步脚本 3D 对战。** 目前每秒只能推进约一步。目标是在正常游戏速度下每秒显示 30 张不同画面。
 
 这是 PS2 日版《奥特曼格斗进化 3》（`SLPS-25441`）的实验性移植。项目使用 [PS2Recomp](https://github.com/ran-j/PS2Recomp) 和 [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) 静态重编译，以原生 `sceGxm` 绘制、合成并显示 3D 画面。
 
-## 当前进度
+## 02.26 真机性能热点
+
+深度计时实验版在真机上完成 **128/128 步对战，用时 117.227 秒，平均 1.092 步/秒**。主分支 `main` 的可构建版本仍是 02.25。[详细测量与优化建议](docs/BENCHMARKS.md#0226-real-hardware-deep-profile)
+
+| 优化目标 | 真机测量结果 |
+| --- | --- |
+| VU1 `0x00002C80` · `936c3474` | 占已归因 VU1 耗时的 **96.08%**，平均每步 190.58 ms |
+| GS 贴图与调色板 | 解码图像缓存命中率达 99.77%，准备耗时中位数仍为 **168.56 ms** |
+| CPU 回退绘制 | 处理了 10.81% 的三角形，单步耗时 P95 达 **713.93 ms** |
+| EE 与 PATH1 | 前三个入口占 EE 自身耗时的 **39.91%**，锁与队列等待 P95 为 196.20 ms |
+
+## 02.25 公开版本
 
 | PS Vita 真机 · 02.25 计时版 | 验证结果 |
 | --- | --- |
@@ -16,7 +27,7 @@
 
 本次有一轮真机运行通过[对战完整性检查](tools/check_fight.py)。步速衡量游戏进度。实际显示帧率、GPU 占用率和整局稳定性仍待验证。[测量方法](docs/BENCHMARKS.md#ps-vita-hardware-0225) · [测试记录](PROGRESS.md)
 
-## 真机对战六阶段耗时
+## 02.25 真机对战六阶段耗时
 
 | 阶段 | 中位数 |
 | --- | ---: |
@@ -31,9 +42,9 @@
 
 ## 参与协作
 
-1. **[GS 图形准备](CONTRIBUTING.md#gs-graphics-preparation)**。分开测量锁等待、指令解析与光栅化，减少 CPU 回退绘制，尝试调色板（CLUT）与纹理缓存或合并同类绘制。
-2. **[EE 执行](CONTRIBUTING.md#ee-execution)**。定位单线程瓶颈，把独立任务分配给其他核心，同时保持事件顺序。
-3. **[VIF1 与 VU1 的 ARM NEON 优化](CONTRIBUTING.md#vif1-and-vu1-on-arm-neon)**。向量化一段解包或数学运算，逐通道与标量实现对比数值和标志位。
+1. **[GS 图形准备](CONTRIBUTING.md#gs-graphics-preparation)**。减少纹理与调色板（CLUT）的重复处理，定位慢帧中最耗时的 CPU 回退绘制。
+2. **[EE 执行](CONTRIBUTING.md#ee-execution)**。测量前三个热点入口。单独验证 PATH1 无锁队列，保持指令包顺序。
+3. **[VIF1 与 VU1 的 ARM NEON 优化](CONTRIBUTING.md#vif1-and-vu1-on-arm-neon)**。从 `0x00002C80` 入手，对照标量实现检查原生 C++ 和 NEON 的逐通道数值与标志位。
 
 欢迎[发起 Issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new)，介绍想做的方向、合成测试或测量计划。没有掌机和游戏文件也可以从下方离线检查开始。
 

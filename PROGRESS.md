@@ -1,6 +1,18 @@
 # Hardware progress · 真机进展
 
-[Project overview](README.md) · [Hardware measurements](docs/BENCHMARKS.md#ps-vita-hardware-0225) · [中文首页](README_zh.md) · [Help wanted](CONTRIBUTING.md#choose-a-starting-point)
+[Project overview](README.md) · [Hardware measurements](docs/BENCHMARKS.md#0226-real-hardware-deep-profile) · [中文首页](README_zh.md) · [Help wanted](CONTRIBUTING.md#choose-a-starting-point)
+
+## 02.26 deep profile on PS Vita
+
+**128/128 combat steps completed in 117.227 s (1.092 steps/s)** with no synchronization signal errors or early exits. The median step took 838.17 ms and P95 reached 1,431.68 ms. App readings were 444 / 222 / 166 MHz for CPU / GPU / XBAR. This was one experimental hardware run. The public build on `main` stays at 02.25.
+
+| Where to start | Hardware evidence | What to test |
+| --- | --- | --- |
+| VU1 `0x00002C80` · `936c3474` | 96.08% of attributed VU1 time, 190.58 ms/step on average | Native C++ and ARM NEON against the scalar reference |
+| Texture / CLUT and raster fallback | 168.56 ms median texture preparation, 713.93 ms P95 CPU rasterization | Reduce repeated uploads and isolate expensive fallback draws |
+| EE and PATH1 | Three entries account for 39.91% of EE self time. Lock and queue waits reach 196.20 ms P95 | Measure dispatch costs and queue contention independently |
+
+[Full hardware breakdown](docs/BENCHMARKS.md#0226-real-hardware-deep-profile) · [How to contribute](CONTRIBUTING.md)
 
 ## 02.25 on a physical PS Vita
 
@@ -17,12 +29,14 @@ The biggest costs in the 60-sample combat window were GS graphics preparation (*
 ### Next hardware checks
 
 1. Repeat the same route at fixed settings and record both completions and early exits. Verify distinct displayed images separately from the submission count.
-2. Split the GS stage into parsing, synchronization, CPU fallback and geometry work. Compare one change at a time against the same 128-step window.
+2. Use the 02.26 breakdown to test one VU1, texture or fallback change per run. Compare both the median and P95 over the same 128 steps.
 3. Recheck the fast build separately. Earlier capped Vita3K trials exposed an intermittent stall and an unresolved EE entry. Emulator results cannot predict a Vita frame rate.
 
 ## 真机记录
 
-02.25 计时版在真机上跑完了 128 步脚本对战，耗时 **129.48 秒**，平均 **0.989 步/秒**。第 1805 步交还手柄，第 1865 步正常退出。CPU、GPU、XBAR 的应用读数为 **444 / 222 / 166 MHz**，CPU 颜色合并耗时为 **0 ms**。下一步要复测稳定性，分开测量 GS 准备、锁等待和回退绘制，并核对实际显示帧率。
+02.26 深度计时实验在真机上完成 128/128 步对战，耗时 **117.227 秒**，平均 **1.092 步/秒**。单步中位数为 838.17 ms，P95 为 1,431.68 ms。VU1 入口 `0x00002C80` 占已归因 VU1 耗时的 96.08%。贴图与调色板准备的中位数为 168.56 ms，CPU 回退绘制的 P95 达 713.93 ms。主分支构建仍为 02.25。
+
+02.25 计时版在真机上跑完了 128 步脚本对战，耗时 **129.48 秒**，平均 **0.989 步/秒**。第 1805 步交还手柄，第 1865 步正常退出。CPU、GPU、XBAR 的应用读数为 **444 / 222 / 166 MHz**，CPU 颜色合并耗时为 **0 ms**。仍需复测稳定性和实际显示帧率。
 
 预告片前半段使用 PS Vita 真机实拍，展示标题、选人和带贴图的 3D 登场。交手和受击截帧来自限速 Vita3K。预告片的剪辑速度不能代表真机性能。目标仍是正常游戏速度下的 30 FPS。
 

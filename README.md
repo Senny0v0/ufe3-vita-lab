@@ -2,11 +2,22 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-A real **PS Vita completed all 128 steps of a scripted 3D fight** in *Ultraman Fighting Evolution 3* (Japanese PS2 release, `SLPS-25441`). Build **02.25 Profile** took **129.48 s**. Combat still advances about one step per second. Our goal is 30 distinct frames per second at normal game speed.
+A real **PS Vita completed all 128 steps of a scripted 3D fight** in *Ultraman Fighting Evolution 3* (Japanese PS2 release, `SLPS-25441`). Combat still advances about one step per second. Our goal is 30 distinct frames per second at normal game speed.
 
 This experimental port uses [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [ufe3-recomp](https://github.com/idiazraz/ufe3-recomp) for static recompilation. The native `sceGxm` renderer keeps the 3D color surface on the GPU through composition and display.
 
-## Current status
+## 02.26 hardware hotspots
+
+The experimental deep profile completed **128/128 combat steps in 117.227 s (1.092 steps/s)**. The public build on `main` remains 02.25. [Full hardware data and first experiments](docs/BENCHMARKS.md#0226-real-hardware-deep-profile)
+
+| Target | What the Vita measured |
+| --- | --- |
+| VU1 `0x00002C80` · `936c3474` | **96.08%** of attributed VU1 time · 190.58 ms/step on average |
+| GS textures / CLUT | **168.56 ms** median preparation despite 99.77% decoded-image cache hits |
+| CPU raster fallback | 10.81% of triangles · **713.93 ms** P95 per step |
+| EE and PATH1 | Top three entries took **39.91%** of EE self time · lock and queue waits reached 196.20 ms P95 |
+
+## 02.25 public build
 
 | PS Vita hardware · 02.25 Profile | Verified result |
 | --- | --- |
@@ -16,7 +27,7 @@ This experimental port uses [PS2Recomp](https://github.com/ran-j/PS2Recomp) and 
 
 One hardware run passed the [fight checker](tools/check_fight.py). The rate measures guest progress. Distinct displayed FPS, GPU utilization and full-match stability remain unverified. [Measurement details](docs/BENCHMARKS.md#ps-vita-hardware-0225) · [Test history](PROGRESS.md)
 
-## Where combat time goes
+## 02.25 six-stage profile
 
 | Hardware stage | Median |
 | --- | ---: |
@@ -31,9 +42,9 @@ These are 60 samples at ticks 1722–1781, with no skipped ticks. Work on differ
 
 ## Help wanted
 
-1. **[GS graphics preparation](CONTRIBUTING.md#gs-graphics-preparation)** — Separate lock waits from parsing and raster work. Eliminate a CPU fallback, cache color lookup tables (CLUTs) and textures, or batch compatible draws.
-2. **[EE execution](CONTRIBUTING.md#ee-execution)** — Profile the single-threaded critical path and move independent work to another core while preserving event order.
-3. **[VIF1 and VU1 on ARM NEON](CONTRIBUTING.md#vif1-and-vu1-on-arm-neon)** — Vectorize one unpack or math kernel and compare lane results and flags against the scalar implementation.
+1. **[GS graphics preparation](CONTRIBUTING.md#gs-graphics-preparation)** — Reduce repeated texture and color lookup table (CLUT) work. Isolate which CPU fallback draws drive the slowest steps.
+2. **[EE execution](CONTRIBUTING.md#ee-execution)** — Profile the three leading dispatch entries. Test a lock-free PATH1 queue separately, preserving packet order.
+3. **[VIF1 and VU1 on ARM NEON](CONTRIBUTING.md#vif1-and-vu1-on-arm-neon)** — Start with entry `0x00002C80`. Compare native C++ and NEON lane results and flags against the scalar implementation.
 
 [Open an issue](https://github.com/Senny0v0/ufe3-vita-lab/issues/new) with the area you want to tackle, a small synthetic test or a measurement plan. You can start with the [offline checks](#quick-start) without a Vita or game files.
 

@@ -4,6 +4,60 @@
 
 Use **steps/s** for guest progress and **FPS** for distinct displayed images per wall-clock second. A queued frame may repeat an image or never reach scanout.
 
+## 02.26 Real-Hardware Deep Profile
+
+**128-step combat, ticks 1668–1796.** On a physical PS Vita, one VU1 entry accounted for **96.08% of attributed VU1 time**. Texture and palette preparation cost **168.56 ms** in the median step. CPU rasterization had the largest spikes. These results come from an experimental profile build. The buildable runtime on `main` remains **02.25**.
+
+| Measurement | One hardware run |
+| --- | ---: |
+| Scripted combat steps completed | 128/128 |
+| Elapsed time and guest progress | 117.227 s · 1.092 steps/s |
+| Median / P95 submission interval | 838.17 / 1,431.68 ms |
+| Synchronization signal errors / early exits | 0 / 0 |
+| CPU / GPU / XBAR, app readings | 444 / 222 / 166 MHz |
+
+The [fight checker](../tools/check_fight.py) validated 129 consecutive submission boundaries, input handoff at tick 1808 and a scheduled stop at 1868. The 128 intervals run from tick 1668 up to the boundary at 1796. P95 uses nearest rank. This run measures guest progress. Displayed FPS and GPU occupancy remain unknown. The 02.25 and 02.26 runs have different instrumentation, so the timing difference alone cannot establish a speedup.
+
+### VU1 entry 0x00002C80
+
+| Image prefix | Entry | Calls | Mean per step | Share of attributed VU1 self time |
+| --- | --- | ---: | ---: | ---: |
+| `936c3474` | `0x00002C80` | 22,004 | 190.58 ms | **96.08%** |
+
+The same entry accounted for **96.01%–97.07%** in two Vita3K profiles. The ranking agrees across platforms. The 190.58 ms figure divides this entry’s total self time by 128 steps. It covers many calls per step.
+
+**First experiment.** Test a native C++ kernel against the [scalar helpers](../tools/vu_scalar_fast.py), then compare an ARM NEON implementation on Cortex-A9. Check lane masks, signed zeros, subnormals and flags with synthetic inputs. Report both kernel time and the full combat interval.
+
+### GS preparation and rasterization
+
+| GS sub-stage | Median ms/step | P95 ms/step |
+| --- | ---: | ---: |
+| Texture and CLUT decode / preparation | **168.56** | 171.33 |
+| GIF parsing and arbitration | 79.60 | 81.45 |
+| Lock and PATH1 queue waits | 69.92 | 196.20 |
+| CPU software rasterization fallback | 58.95 | **713.93** |
+| Geometry preparation and batching | 45.35 | 45.77 |
+
+- **Repeated work.** Texture and color lookup table (CLUT) preparation recorded a median **4,946 calls/step**. Decoded-image lookups hit **99.77%** of the time, yet texture uploads still totaled **5.09 MiB/step**. Measure cache-hit work, palette validation and upload reuse separately. These counters describe different operations.
+- **Long steps.** The CPU handled **10.81%** of routed triangles. CPU fallback peaked at **979.55 ms**. Across all 128 intervals, Pearson **r = 0.986** between fallback time and the corresponding submission gap. This association makes fallback a priority for tail latency. A controlled change is needed to establish causality.
+- **Waiting.** The combined wait scope recorded **1,132,309 lock acquisitions** and **7,455 queue probes** across the segment. Separate lock contention from PATH1 queue delay before testing a lock-free design. Preserve packet ordering, barriers and backpressure.
+
+Start with [triangle routing and the PATH1 patch](../patches/native-gxm-v2.patch), [GXM texture handling](../src/ufe_gpu.c) and the [worker test](../src/test_worker720.cpp). GS scopes on different workers can overlap. Adding medians does not yield wall time.
+
+### EE dispatch hotspots
+
+| Guest entry | Calls in 128 steps | Mean ms/call | EE self time |
+| --- | ---: | ---: | ---: |
+| `0x00338AC0` | 640 | 12.06 | 15.89% |
+| `0x0033B138` | 5,248 | 1.173 | 12.68% |
+| `0x003396D8` | 144,455 | 0.038 | 11.34% |
+
+Together these entries account for **39.91% of attributed EE self time**. A separate measurement across 48 input-aligned load samples puts the EE thread at **74.11%** of the combined EE, raster, submission and display thread counter increments. This fraction measures the thread’s share of the tracked work. It cannot be added to a dispatch share.
+
+**First experiment.** Trace the three entries privately, starting at `ufeDispatchTarget` in the [runtime patch](../patches/native-gxm-v2.patch). Compare reducing the cost of the slowest call with reducing dispatch overhead at the most frequent entry. Keep queue experiments separate so each change has a measurable effect.
+
+[Contribution guide](../CONTRIBUTING.md) · Share original tests, implementation ideas and aggregate timings only. Keep generated or decompiled game code, raw logs and game assets private.
+
 ## PS Vita hardware 02.25
 
 **One physical PS Vita completed the full scripted 128-step 3D fight segment in 129.484976 seconds (0.989 steps/s).** This was the native GXM v2 profile build with `UFE_PROFILE_STAGES` enabled. The [checker](../tools/check_fight.py) found all 129 consecutive submission boundaries from tick 1668 through 1796 in scene 7. The queue count rose by one at each step. The measured interval starts at the first boundary and ends at the last. It excludes the entrance and later manual control.
